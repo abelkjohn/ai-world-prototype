@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import type {
   StoryGenre,
   StoryMemoryContext,
+  StoryPromptCampaignSummary,
   StoryPromptMemoryEntity,
+  StoryPromptPlayerState,
   StoryRecentTurn,
   StoryTurnRequest,
   StoryTurnStreamEvent,
@@ -22,7 +24,7 @@ export const runtime = "nodejs";
 
 const MAX_PLAYER_TEXT_LENGTH = 2_000;
 const MAX_PREMISE_LENGTH = 1_500;
-const MAX_RECENT_TURNS = 8;
+const MAX_RECENT_TURNS = 10;
 const MAX_RECENT_TURN_TEXT_LENGTH = 1_500;
 const MAX_MEMORY_ENTITIES = 8;
 const MAX_MEMORY_FACTS = 5;
@@ -209,6 +211,53 @@ function cleanMemoryEntity(value: unknown): StoryPromptMemoryEntity | null {
   };
 }
 
+function cleanPlayerState(value: unknown): StoryPromptPlayerState | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+
+  const raw = value as Partial<StoryPromptPlayerState>;
+  const summary = cleanString(raw.summary, 500);
+
+  return {
+    summary: summary || "Unknown.",
+    inventory: cleanStringList(raw.inventory, 40, 240),
+    conditions: cleanStringList(raw.conditions, 40, 240),
+    ...(cleanString(raw.currentLocationName, 160)
+      ? { currentLocationName: cleanString(raw.currentLocationName, 160) }
+      : {}),
+    openThreads: cleanStringList(raw.openThreads, 30, 360),
+  };
+}
+
+function cleanCampaignSummary(
+  value: unknown
+): StoryPromptCampaignSummary | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+
+  const raw = value as Partial<StoryPromptCampaignSummary>;
+  const summary = cleanString(raw.summary, 1_800);
+
+  if (!summary) {
+    return undefined;
+  }
+
+  const lastCoveredTurnIndex =
+    typeof raw.lastCoveredTurnIndex === "number" &&
+    Number.isFinite(raw.lastCoveredTurnIndex)
+      ? raw.lastCoveredTurnIndex
+      : 0;
+
+  return {
+    summary,
+    majorEvents: cleanStringList(raw.majorEvents, 30, 300),
+    unresolvedThreads: cleanStringList(raw.unresolvedThreads, 30, 300),
+    lastCoveredTurnIndex,
+  };
+}
+
 function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
@@ -216,6 +265,8 @@ function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
 
   const raw = value as Partial<StoryMemoryContext>;
 
+  const campaignSummary = cleanCampaignSummary(raw.campaignSummary);
+  const playerState = cleanPlayerState(raw.playerState);
   const currentLocationEntity = cleanMemoryEntity(raw.currentLocationEntity);
 
   const relevantEntities = Array.isArray(raw.relevantEntities)
@@ -230,9 +281,11 @@ function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
   });
 
   return {
+    ...(campaignSummary ? { campaignSummary } : {}),
+    ...(playerState ? { playerState } : {}),
     ...(currentLocationEntity ? { currentLocationEntity } : {}),
     relevantEntities: dedupedEntities,
-    openThreads: cleanStringList(raw.openThreads, 20, 360),
+    openThreads: cleanStringList(raw.openThreads, 30, 360),
     retrievalNotes: cleanStringList(raw.retrievalNotes, 20, 240),
   };
 }
@@ -408,6 +461,10 @@ export async function POST(request: Request) {
         "X-Story-Memory-Entities": String(
           memoryContext?.relevantEntities.length ?? 0
         ),
+        "X-Story-Raw-Turns": String(recentTurns.length),
+        "X-Story-Has-Campaign-Summary": memoryContext?.campaignSummary
+          ? "true"
+          : "false",
       },
     });
   } catch (error) {

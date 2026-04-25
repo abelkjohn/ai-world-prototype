@@ -5,18 +5,26 @@ import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import type {
+  StoryCampaignSummary,
+  StoryCampaignSummaryResponse,
+  StoryChunkSummary,
+  StoryChunkSummaryResponse,
   StoryRecentTurn,
   StorySession,
   StoryStatePatch,
   StoryTurnStreamEvent,
   WorldEntity,
 } from "@/lib/story/types";
+import { assembleStoryTurnContext } from "@/lib/story/contextAssembly";
 import {
   applyEntityMemoryFromStatePatch,
   applyStatePatchToStorySession,
+  getStoryCampaignSummary,
+  getStoryChunkSummaries,
   getStorySession,
   getWorldEntities,
-  selectRelevantMemoriesForTurn,
+  saveStoryCampaignSummary,
+  saveStoryChunkSummary,
 } from "@/lib/story/storyStorage";
 
 type LocalTurn = StoryRecentTurn & {
@@ -141,6 +149,66 @@ function EntityCard({ entity }: { entity: WorldEntity }) {
   );
 }
 
+function ChunkSummaryCard({ chunk }: { chunk: StoryChunkSummary }) {
+  return (
+    <article className="rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
+      <p className="text-xs uppercase tracking-[0.2em] text-zinc-600">
+        Turns {chunk.turnStartIndex}-{chunk.turnEndIndex}
+      </p>
+
+      <p className="mt-3 text-xs leading-5 text-zinc-300">{chunk.summary}</p>
+
+      {chunk.keyEvents.length > 0 ? (
+        <p className="mt-3 text-xs leading-5 text-zinc-500">
+          Events: {chunk.keyEvents.join("; ")}
+        </p>
+      ) : null}
+
+      {chunk.importantEntities.length > 0 ? (
+        <p className="mt-2 text-xs leading-5 text-zinc-500">
+          Entities: {chunk.importantEntities.join("; ")}
+        </p>
+      ) : null}
+
+      {chunk.unresolvedThreads.length > 0 ? (
+        <p className="mt-2 text-xs leading-5 text-zinc-500">
+          Open: {chunk.unresolvedThreads.join("; ")}
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
+function CampaignSummaryCard({
+  campaignSummary,
+}: {
+  campaignSummary: StoryCampaignSummary;
+}) {
+  return (
+    <article className="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
+      <p className="text-xs uppercase tracking-[0.2em] text-zinc-600">
+        Covered through turn {campaignSummary.lastCoveredTurnIndex}
+      </p>
+
+      <p className="mt-3 text-xs leading-5 text-zinc-300">
+        {campaignSummary.summary}
+      </p>
+
+      {campaignSummary.majorEvents.length > 0 ? (
+        <p className="mt-3 text-xs leading-5 text-zinc-500">
+          Major events: {campaignSummary.majorEvents.join("; ")}
+        </p>
+      ) : null}
+
+      {campaignSummary.unresolvedThreads.length > 0 ? (
+        <p className="mt-2 text-xs leading-5 text-zinc-500">
+          Open threads: {campaignSummary.unresolvedThreads.join("; ")}
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
 export default function StorySessionPage() {
   const params = useParams<{ sessionId: string }>();
 
@@ -152,8 +220,20 @@ export default function StorySessionPage() {
     return getWorldEntities(params.sessionId);
   }, [params.sessionId]);
 
+  const initialSummaries = useMemo(() => {
+    return getStoryChunkSummaries(params.sessionId);
+  }, [params.sessionId]);
+
+  const initialCampaignSummary = useMemo(() => {
+    return getStoryCampaignSummary(params.sessionId);
+  }, [params.sessionId]);
+
   const [session, setSession] = useState<StorySession | null>(initialSession);
   const [entities, setEntities] = useState<WorldEntity[]>(initialEntities);
+  const [chunkSummaries, setChunkSummaries] =
+    useState<StoryChunkSummary[]>(initialSummaries);
+  const [campaignSummary, setCampaignSummary] =
+    useState<StoryCampaignSummary | null>(initialCampaignSummary);
 
   const [playerText, setPlayerText] = useState("");
   const [turns, setTurns] = useState<LocalTurn[]>([]);
@@ -165,6 +245,102 @@ export default function StorySessionPage() {
   const [requestState, setRequestState] = useState<TurnRequestState>({
     status: "idle",
   });
+
+  async function updateCampaignSummary(input: {
+    summarySession: StorySession;
+    chunkSummary: StoryChunkSummary;
+  }) {
+    try {
+      const response = await fetch("/api/story/summary/campaign", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: input.summarySession.id,
+          premise: input.summarySession.premise,
+          genre: input.summarySession.genre,
+          previousSummary: campaignSummary,
+          chunkSummary: input.chunkSummary,
+        }),
+      });
+
+      const json = await response.json();
+
+      if (!response.ok || !json?.ok) {
+        console.error("[story.summary.campaign_failed]", json);
+        return;
+      }
+
+      const data = json as StoryCampaignSummaryResponse;
+
+      const saved = saveStoryCampaignSummary(data.campaignSummary);
+      setCampaignSummary(saved);
+    } catch (error) {
+      console.error("[story.summary.campaign_failed]", error);
+    }
+  }
+
+  async function maybeCreateChunkSummary(input: {
+    summarySession: StorySession;
+    nextTurns: LocalTurn[];
+    completedTurnIndex: number;
+  }) {
+    if (input.completedTurnIndex % 5 !== 0) {
+      return;
+    }
+
+    const summaryTurns = input.nextTurns.slice(-5);
+
+    if (summaryTurns.length !== 5) {
+      return;
+    }
+
+    const turnStartIndex = summaryTurns[0].index;
+    const turnEndIndex = summaryTurns[summaryTurns.length - 1].index;
+
+    try {
+      const response = await fetch("/api/story/summary/chunk", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: input.summarySession.id,
+          premise: input.summarySession.premise,
+          genre: input.summarySession.genre,
+          turnStartIndex,
+          turnEndIndex,
+          turns: summaryTurns.map((turn) => ({
+            id: turn.id,
+            index: turn.index,
+            playerText: turn.playerText,
+            narratorText: turn.narratorText,
+          })),
+          openThreads: input.summarySession.openThreads,
+        }),
+      });
+
+      const json = await response.json();
+
+      if (!response.ok || !json?.ok) {
+        console.error("[story.summary.chunk_failed]", json);
+        return;
+      }
+
+      const data = json as StoryChunkSummaryResponse;
+
+      const summaries = saveStoryChunkSummary(data.summary);
+      setChunkSummaries(summaries);
+
+      await updateCampaignSummary({
+        summarySession: input.summarySession,
+        chunkSummary: data.summary,
+      });
+    } catch (error) {
+      console.error("[story.summary.chunk_failed]", error);
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -182,14 +358,15 @@ export default function StorySessionPage() {
     const turnIndex = turns.length + 1;
     const turnId = createClientTurnId(turnIndex);
 
-    const recentTurns = turns.slice(-6).map((turn) => ({
+    const recentTurns = turns.slice(-10).map((turn) => ({
       playerText: turn.playerText,
       narratorText: turn.narratorText,
     }));
 
-    const memoryContext = selectRelevantMemoriesForTurn({
+    const memoryContext = assembleStoryTurnContext({
       session,
       entities,
+      campaignSummary,
       playerText: trimmed,
       recentTurns,
     });
@@ -297,6 +474,7 @@ export default function StorySessionPage() {
       }
 
       let statePatchApplied = false;
+      let latestSession = session;
 
       if (finalStatePatch) {
         const updatedSession = applyStatePatchToStorySession({
@@ -305,6 +483,7 @@ export default function StorySessionPage() {
         });
 
         if (updatedSession) {
+          latestSession = updatedSession;
           setSession(updatedSession);
           statePatchApplied = true;
         }
@@ -317,26 +496,32 @@ export default function StorySessionPage() {
         });
 
         if (entityMemoryResult.session) {
+          latestSession = entityMemoryResult.session;
           setSession(entityMemoryResult.session);
         }
 
         setEntities(entityMemoryResult.entities);
       }
 
-      setTurns((current) => [
-        ...current,
-        {
-          id: turnId,
-          index: turnIndex,
-          playerText: trimmed,
-          narratorText: finalNarration,
-          ...(finalStatePatch ? { statePatch: finalStatePatch } : {}),
-          ...(finalPatchError
-            ? { statePatchParseError: finalPatchError }
-            : {}),
-          statePatchApplied,
-        },
-      ]);
+      const completedTurn: LocalTurn = {
+        id: turnId,
+        index: turnIndex,
+        playerText: trimmed,
+        narratorText: finalNarration,
+        ...(finalStatePatch ? { statePatch: finalStatePatch } : {}),
+        ...(finalPatchError ? { statePatchParseError: finalPatchError } : {}),
+        statePatchApplied,
+      };
+
+      const nextTurns = [...turns, completedTurn];
+
+      setTurns(nextTurns);
+
+      await maybeCreateChunkSummary({
+        summarySession: latestSession,
+        nextTurns,
+        completedTurnIndex: turnIndex,
+      });
 
       setActivePlayerText("");
       setActiveNarration("");
@@ -582,6 +767,40 @@ export default function StorySessionPage() {
               </p>
 
               <StateList items={openThreads} />
+            </section>
+
+            <section>
+              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                Campaign summary
+              </p>
+
+              {!campaignSummary ? (
+                <p className="mt-2 text-sm leading-6 text-zinc-600">
+                  None yet. It updates after the first 5-turn chunk summary,
+                  because even pretend worlds need minutes.
+                </p>
+              ) : (
+                <CampaignSummaryCard campaignSummary={campaignSummary} />
+              )}
+            </section>
+
+            <section>
+              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                Chunk summaries
+              </p>
+
+              {chunkSummaries.length === 0 ? (
+                <p className="mt-2 text-sm leading-6 text-zinc-600">
+                  None yet. A summary appears every 5 turns, because apparently
+                  stories now need compression middleware.
+                </p>
+              ) : (
+                <div className="mt-3 flex flex-col gap-3">
+                  {chunkSummaries.map((chunk) => (
+                    <ChunkSummaryCard key={chunk.id} chunk={chunk} />
+                  ))}
+                </div>
+              )}
             </section>
 
             <section>

@@ -1,17 +1,24 @@
 import "server-only";
 
 import type {
+  StoryCampaignSummary,
+  StoryChunkSummary,
   StoryGenre,
   StoryMemoryContext,
   StoryRecentTurn,
   StoryStatePatch,
   StoryStatePatchEntityMention,
   StoryStatePatchFactUpdate,
+  StorySummaryTurn,
   StoryTurnModelOutput,
   WorldEntityType,
   WorldFactKind,
 } from "@/lib/story/types";
 import {
+  buildCampaignSummarySystemPrompt,
+  buildCampaignSummaryUserPrompt,
+  buildChunkSummarySystemPrompt,
+  buildChunkSummaryUserPrompt,
   buildStatePatchExtractionSystemPrompt,
   buildStatePatchExtractionUserPrompt,
 } from "@/lib/story/prompts";
@@ -103,6 +110,14 @@ function cleanStringList(value: unknown, maxItems = 12, maxLength = 240) {
     .slice(0, maxItems);
 
   return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function cleanRequiredStringList(
+  value: unknown,
+  maxItems = 12,
+  maxLength = 240
+) {
+  return cleanStringList(value, maxItems, maxLength) ?? [];
 }
 
 function cleanConfidence(value: unknown) {
@@ -275,6 +290,40 @@ function parseStoryTurnModelOutput(input: {
   };
 }
 
+function parseOpenAiStyleSseChunk(rawChunk: string) {
+  const contentParts: string[] = [];
+
+  const lines = rawChunk
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    if (!line.startsWith("data:")) {
+      continue;
+    }
+
+    const data = line.replace(/^data:\s*/, "");
+
+    if (!data || data === "[DONE]") {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(data) as ChatCompletionStreamChunk;
+      const content = parsed.choices?.[0]?.delta?.content;
+
+      if (typeof content === "string") {
+        contentParts.push(content);
+      }
+    } catch {
+      // Streaming chunks are grubby little fragments. Keep going.
+    }
+  }
+
+  return contentParts.join("");
+}
+
 export async function createStoryNarration(input: {
   messages: ChatMessage[];
 }): Promise<{
@@ -325,40 +374,6 @@ export async function createStoryNarration(input: {
     provider: config.provider,
     model: config.model,
   };
-}
-
-function parseOpenAiStyleSseChunk(rawChunk: string) {
-  const contentParts: string[] = [];
-
-  const lines = rawChunk
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  for (const line of lines) {
-    if (!line.startsWith("data:")) {
-      continue;
-    }
-
-    const data = line.replace(/^data:\s*/, "");
-
-    if (!data || data === "[DONE]") {
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(data) as ChatCompletionStreamChunk;
-      const content = parsed.choices?.[0]?.delta?.content;
-
-      if (typeof content === "string") {
-        contentParts.push(content);
-      }
-    } catch {
-      // Streaming chunks are grubby little fragments. Keep going.
-    }
-  }
-
-  return contentParts.join("");
 }
 
 export async function createStoryNarrationTextStream(input: {
@@ -523,4 +538,186 @@ export async function extractStoryTurnModelOutput(input: {
     rawText,
     fallbackNarration: input.narration,
   });
+}
+
+export async function createStoryChunkSummary(input: {
+  premise: string;
+  genre: StoryGenre | "unknown";
+  turnStartIndex: number;
+  turnEndIndex: number;
+  turns: StorySummaryTurn[];
+  openThreads: string[];
+}): Promise<{
+  summary: string;
+  keyEvents: string[];
+  importantEntities: string[];
+  unresolvedThreads: string[];
+}> {
+  const config = getStoryLlmConfig();
+
+  assertStoryLlmConfig(config);
+
+  const response = await fetch(`${config.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: config.model,
+      messages: [
+        {
+          role: "system",
+          content: buildChunkSummarySystemPrompt(),
+        },
+        {
+          role: "user",
+          content: buildChunkSummaryUserPrompt(input),
+        },
+      ],
+      temperature: 0,
+      max_tokens: 700,
+      response_format: {
+        type: "json_object",
+      },
+    }),
+    cache: "no-store",
+  });
+
+  const json = (await response.json().catch(() => null)) as
+    | ChatCompletionResponse
+    | null;
+
+  if (!response.ok) {
+    throw new Error(
+      getProviderErrorMessage(
+        json,
+        `Provider returned HTTP ${response.status}.`
+      )
+    );
+  }
+
+  const rawText = json?.choices?.[0]?.message?.content;
+
+  if (!rawText) {
+    throw new Error("Provider returned an empty chunk summary.");
+  }
+
+  const parsed = parseJsonObjectFromText(rawText);
+
+  if (!isRecord(parsed)) {
+    throw new Error("Parsed chunk summary was not an object.");
+  }
+
+  const summary = cleanString(parsed.summary, 1_200);
+
+  if (!summary) {
+    throw new Error("Chunk summary did not include a summary string.");
+  }
+
+  return {
+    summary,
+    keyEvents: cleanRequiredStringList(parsed.keyEvents, 12, 300),
+    importantEntities: cleanRequiredStringList(
+      parsed.importantEntities,
+      16,
+      180
+    ),
+    unresolvedThreads: cleanRequiredStringList(
+      parsed.unresolvedThreads,
+      12,
+      300
+    ),
+  };
+}
+
+export async function createStoryCampaignSummary(input: {
+  premise: string;
+  genre: StoryGenre | "unknown";
+  previousSummary?: StoryCampaignSummary | null;
+  chunkSummary: StoryChunkSummary;
+}): Promise<{
+  summary: string;
+  majorEvents: string[];
+  unresolvedThreads: string[];
+  lastCoveredTurnIndex: number;
+}> {
+  const config = getStoryLlmConfig();
+
+  assertStoryLlmConfig(config);
+
+  const response = await fetch(`${config.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: config.model,
+      messages: [
+        {
+          role: "system",
+          content: buildCampaignSummarySystemPrompt(),
+        },
+        {
+          role: "user",
+          content: buildCampaignSummaryUserPrompt(input),
+        },
+      ],
+      temperature: 0,
+      max_tokens: 900,
+      response_format: {
+        type: "json_object",
+      },
+    }),
+    cache: "no-store",
+  });
+
+  const json = (await response.json().catch(() => null)) as
+    | ChatCompletionResponse
+    | null;
+
+  if (!response.ok) {
+    throw new Error(
+      getProviderErrorMessage(
+        json,
+        `Provider returned HTTP ${response.status}.`
+      )
+    );
+  }
+
+  const rawText = json?.choices?.[0]?.message?.content;
+
+  if (!rawText) {
+    throw new Error("Provider returned an empty campaign summary.");
+  }
+
+  const parsed = parseJsonObjectFromText(rawText);
+
+  if (!isRecord(parsed)) {
+    throw new Error("Parsed campaign summary was not an object.");
+  }
+
+  const summary = cleanString(parsed.summary, 1_800);
+
+  if (!summary) {
+    throw new Error("Campaign summary did not include a summary string.");
+  }
+
+  const lastCoveredTurnIndex =
+    typeof parsed.lastCoveredTurnIndex === "number" &&
+    Number.isFinite(parsed.lastCoveredTurnIndex)
+      ? parsed.lastCoveredTurnIndex
+      : input.chunkSummary.turnEndIndex;
+
+  return {
+    summary,
+    majorEvents: cleanRequiredStringList(parsed.majorEvents, 20, 300),
+    unresolvedThreads: cleanRequiredStringList(
+      parsed.unresolvedThreads,
+      20,
+      300
+    ),
+    lastCoveredTurnIndex,
+  };
 }

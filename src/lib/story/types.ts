@@ -160,11 +160,91 @@ export type StoryPromptMemoryEntity = {
   openThreads: string[];
 };
 
+export type StoryPromptCampaignSummary = {
+  summary: string;
+  majorEvents: string[];
+  unresolvedThreads: string[];
+  lastCoveredTurnIndex: number;
+};
+
+export type StoryPromptPlayerState = {
+  summary: string;
+  inventory: string[];
+  conditions: string[];
+  currentLocationName?: string;
+  openThreads: string[];
+};
+
 export type StoryMemoryContext = {
+  campaignSummary?: StoryPromptCampaignSummary;
+  playerState?: StoryPromptPlayerState;
   currentLocationEntity?: StoryPromptMemoryEntity;
   relevantEntities: StoryPromptMemoryEntity[];
   openThreads: string[];
-  retrievalNotes: string[];
+
+  /**
+   * Kept for internal inspection/backward compatibility.
+   * The prompt builder intentionally does not include these notes,
+   * because debug-flavored text does not belong in the story prompt.
+   */
+  retrievalNotes?: string[];
+};
+
+export type StorySummaryTurn = {
+  id?: string;
+  index: number;
+  playerText: string;
+  narratorText: string;
+};
+
+export type StoryChunkSummary = {
+  id: string;
+  sessionId: string;
+  turnStartIndex: number;
+  turnEndIndex: number;
+  summary: string;
+  keyEvents: string[];
+  importantEntities: string[];
+  unresolvedThreads: string[];
+  createdAt: number;
+};
+
+export type StoryChunkSummaryRequest = {
+  sessionId: string;
+  premise?: string;
+  genre?: StoryGenre;
+  turnStartIndex: number;
+  turnEndIndex: number;
+  turns: StorySummaryTurn[];
+  openThreads?: string[];
+};
+
+export type StoryChunkSummaryResponse = {
+  ok: true;
+  summary: StoryChunkSummary;
+};
+
+export type StoryCampaignSummary = {
+  sessionId: string;
+  summary: string;
+  majorEvents: string[];
+  unresolvedThreads: string[];
+  lastCoveredTurnIndex: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type StoryCampaignSummaryRequest = {
+  sessionId: string;
+  premise?: string;
+  genre?: StoryGenre;
+  previousSummary?: StoryCampaignSummary | null;
+  chunkSummary: StoryChunkSummary;
+};
+
+export type StoryCampaignSummaryResponse = {
+  ok: true;
+  campaignSummary: StoryCampaignSummary;
 };
 
 export type StoryTurnRequest = {

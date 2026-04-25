@@ -2,6 +2,8 @@
 
 import type {
   PlayerStatus,
+  StoryCampaignSummary,
+  StoryChunkSummary,
   StoryGenre,
   StoryMemoryContext,
   StoryPromptMemoryEntity,
@@ -19,6 +21,9 @@ import type {
 
 const STORY_SESSIONS_KEY = "ai-dungeon-prototype:story-sessions";
 const WORLD_ENTITIES_KEY = "ai-dungeon-prototype:world-entities";
+const STORY_CHUNK_SUMMARIES_KEY = "ai-dungeon-prototype:chunk-summaries";
+const STORY_CAMPAIGN_SUMMARIES_KEY =
+  "ai-dungeon-prototype:campaign-summaries";
 
 const VALID_GENRES = new Set<StoryGenre>([
   "fantasy",
@@ -356,6 +361,62 @@ function normalizeWorldEntity(value: unknown): WorldEntity | null {
   };
 }
 
+function normalizeChunkSummary(value: unknown): StoryChunkSummary | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = cleanString(value.id, 200);
+  const sessionId = cleanString(value.sessionId, 200);
+  const summary = cleanString(value.summary, 1_200);
+
+  if (!id || !sessionId || !summary) {
+    return null;
+  }
+
+  const turnStartIndex = normalizeNumber(value.turnStartIndex, 0);
+  const turnEndIndex = normalizeNumber(value.turnEndIndex, 0);
+
+  if (!turnStartIndex || !turnEndIndex) {
+    return null;
+  }
+
+  return {
+    id,
+    sessionId,
+    turnStartIndex,
+    turnEndIndex,
+    summary,
+    keyEvents: cleanStringList(value.keyEvents, 12, 300),
+    importantEntities: cleanStringList(value.importantEntities, 16, 180),
+    unresolvedThreads: cleanStringList(value.unresolvedThreads, 12, 300),
+    createdAt: normalizeNumber(value.createdAt, Date.now()),
+  };
+}
+
+function normalizeCampaignSummary(value: unknown): StoryCampaignSummary | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const sessionId = cleanString(value.sessionId, 200);
+  const summary = cleanString(value.summary, 1_800);
+
+  if (!sessionId || !summary) {
+    return null;
+  }
+
+  return {
+    sessionId,
+    summary,
+    majorEvents: cleanStringList(value.majorEvents, 30, 300),
+    unresolvedThreads: cleanStringList(value.unresolvedThreads, 30, 300),
+    lastCoveredTurnIndex: normalizeNumber(value.lastCoveredTurnIndex, 0),
+    createdAt: normalizeNumber(value.createdAt, Date.now()),
+    updatedAt: normalizeNumber(value.updatedAt, Date.now()),
+  };
+}
+
 function saveStorySessions(sessions: StorySession[]) {
   window.localStorage.setItem(STORY_SESSIONS_KEY, JSON.stringify(sessions));
 }
@@ -388,6 +449,74 @@ function getStoredWorldEntities(): WorldEntity[] {
 
 function saveWorldEntities(entities: WorldEntity[]) {
   window.localStorage.setItem(WORLD_ENTITIES_KEY, JSON.stringify(entities));
+}
+
+function getStoredChunkSummaries(): StoryChunkSummary[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(STORY_CHUNK_SUMMARIES_KEY);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed
+      .map(normalizeChunkSummary)
+      .filter((summary): summary is StoryChunkSummary => Boolean(summary));
+  } catch {
+    return [];
+  }
+}
+
+function saveChunkSummaries(summaries: StoryChunkSummary[]) {
+  window.localStorage.setItem(
+    STORY_CHUNK_SUMMARIES_KEY,
+    JSON.stringify(summaries)
+  );
+}
+
+function getStoredCampaignSummaries(): StoryCampaignSummary[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(STORY_CAMPAIGN_SUMMARIES_KEY);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed
+      .map(normalizeCampaignSummary)
+      .filter(
+        (summary): summary is StoryCampaignSummary => Boolean(summary)
+      );
+  } catch {
+    return [];
+  }
+}
+
+function saveCampaignSummaries(summaries: StoryCampaignSummary[]) {
+  window.localStorage.setItem(
+    STORY_CAMPAIGN_SUMMARIES_KEY,
+    JSON.stringify(summaries)
+  );
 }
 
 function createWorldFact(input: {
@@ -779,7 +908,9 @@ function findCurrentLocationEntity(input: {
 
     return (
       input.entities.find((entity) => {
-        return entity.type === "place" && getEntityKeys(entity).has(locationName);
+        return (
+          entity.type === "place" && getEntityKeys(entity).has(locationName)
+        );
       }) ?? null
     );
   }
@@ -854,6 +985,51 @@ export function getWorldEntities(sessionId: string) {
   return getStoredWorldEntities()
     .filter((entity) => entity.sessionId === sessionId)
     .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function getStoryChunkSummaries(sessionId: string) {
+  return getStoredChunkSummaries()
+    .filter((summary) => summary.sessionId === sessionId)
+    .sort((a, b) => a.turnStartIndex - b.turnStartIndex);
+}
+
+export function saveStoryChunkSummary(summary: StoryChunkSummary) {
+  const existing = getStoredChunkSummaries();
+
+  const withoutDuplicate = existing.filter((item) => {
+    return !(
+      item.sessionId === summary.sessionId &&
+      item.turnStartIndex === summary.turnStartIndex &&
+      item.turnEndIndex === summary.turnEndIndex
+    );
+  });
+
+  const next = [...withoutDuplicate, summary];
+
+  saveChunkSummaries(next);
+
+  return getStoryChunkSummaries(summary.sessionId);
+}
+
+export function getStoryCampaignSummary(sessionId: string) {
+  return (
+    getStoredCampaignSummaries().find(
+      (summary) => summary.sessionId === sessionId
+    ) ?? null
+  );
+}
+
+export function saveStoryCampaignSummary(summary: StoryCampaignSummary) {
+  const existing = getStoredCampaignSummaries();
+
+  const next = [
+    ...existing.filter((item) => item.sessionId !== summary.sessionId),
+    summary,
+  ];
+
+  saveCampaignSummaries(next);
+
+  return getStoryCampaignSummary(summary.sessionId);
 }
 
 export function applyStatePatchToStorySession(input: {
