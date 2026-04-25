@@ -3,6 +3,7 @@ import type {
   StoryGenre,
   StoryMemoryContext,
   StoryPromptCampaignSummary,
+  StoryPromptChunkSummary,
   StoryPromptMemoryEntity,
   StoryPromptPlayerState,
   StoryRecentTurn,
@@ -15,10 +16,7 @@ import {
   buildStorySystemPrompt,
   buildStoryUserPrompt,
 } from "@/lib/story/prompts";
-import {
-  createStoryNarrationTextStream,
-  extractStoryTurnModelOutput,
-} from "@/lib/server/storyLlmClient";
+import { createStoryNarrationTextStream } from "@/lib/server/storyLlmClient";
 
 export const runtime = "nodejs";
 
@@ -28,6 +26,7 @@ const MAX_RECENT_TURNS = 10;
 const MAX_RECENT_TURN_TEXT_LENGTH = 1_500;
 const MAX_MEMORY_ENTITIES = 8;
 const MAX_MEMORY_FACTS = 5;
+const MAX_MEMORY_CHUNK_SUMMARIES = 3;
 
 const VALID_GENRES = new Set<StoryGenre>([
   "fantasy",
@@ -218,14 +217,13 @@ function cleanPlayerState(value: unknown): StoryPromptPlayerState | undefined {
 
   const raw = value as Partial<StoryPromptPlayerState>;
   const summary = cleanString(raw.summary, 500);
+  const currentLocationName = cleanString(raw.currentLocationName, 160);
 
   return {
     summary: summary || "Unknown.",
     inventory: cleanStringList(raw.inventory, 40, 240),
     conditions: cleanStringList(raw.conditions, 40, 240),
-    ...(cleanString(raw.currentLocationName, 160)
-      ? { currentLocationName: cleanString(raw.currentLocationName, 160) }
-      : {}),
+    ...(currentLocationName ? { currentLocationName } : {}),
     openThreads: cleanStringList(raw.openThreads, 30, 360),
   };
 }
@@ -258,6 +256,42 @@ function cleanCampaignSummary(
   };
 }
 
+function cleanPromptChunkSummary(
+  value: unknown
+): StoryPromptChunkSummary | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+
+  const raw = value as Partial<StoryPromptChunkSummary>;
+
+  const turnStartIndex =
+    typeof raw.turnStartIndex === "number" &&
+    Number.isFinite(raw.turnStartIndex)
+      ? raw.turnStartIndex
+      : 0;
+
+  const turnEndIndex =
+    typeof raw.turnEndIndex === "number" && Number.isFinite(raw.turnEndIndex)
+      ? raw.turnEndIndex
+      : 0;
+
+  const summary = cleanString(raw.summary, 1_500);
+
+  if (!turnStartIndex || !turnEndIndex || !summary) {
+    return null;
+  }
+
+  return {
+    turnStartIndex,
+    turnEndIndex,
+    summary,
+    keyEvents: cleanStringList(raw.keyEvents, 12, 300),
+    importantEntities: cleanStringList(raw.importantEntities, 16, 180),
+    unresolvedThreads: cleanStringList(raw.unresolvedThreads, 12, 300),
+  };
+}
+
 function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
@@ -266,6 +300,16 @@ function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
   const raw = value as Partial<StoryMemoryContext>;
 
   const campaignSummary = cleanCampaignSummary(raw.campaignSummary);
+
+  const recentChunkSummaries = Array.isArray(raw.recentChunkSummaries)
+    ? raw.recentChunkSummaries
+        .slice(-MAX_MEMORY_CHUNK_SUMMARIES)
+        .map(cleanPromptChunkSummary)
+        .filter(
+          (summary): summary is StoryPromptChunkSummary => Boolean(summary)
+        )
+    : [];
+
   const playerState = cleanPlayerState(raw.playerState);
   const currentLocationEntity = cleanMemoryEntity(raw.currentLocationEntity);
 
@@ -282,6 +326,7 @@ function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
 
   return {
     ...(campaignSummary ? { campaignSummary } : {}),
+    ...(recentChunkSummaries.length > 0 ? { recentChunkSummaries } : {}),
     ...(playerState ? { playerState } : {}),
     ...(currentLocationEntity ? { currentLocationEntity } : {}),
     relevantEntities: dedupedEntities,
@@ -292,24 +337,6 @@ function cleanMemoryContext(value: unknown): StoryMemoryContext | undefined {
 
 function encodeEvent(event: StoryTurnStreamEvent) {
   return new TextEncoder().encode(`${JSON.stringify(event)}\n`);
-}
-
-function logPatchParseFailure(input: {
-  sessionId: string;
-  error: unknown;
-  narration: string;
-}) {
-  console.error("[story.turn.statePatch.parse_failed]", {
-    sessionId: input.sessionId,
-    narrationLength: input.narration.length,
-    error:
-      input.error instanceof Error
-        ? {
-            name: input.error.name,
-            message: input.error.message,
-          }
-        : input.error,
-  });
 }
 
 export async function POST(request: Request) {
@@ -371,8 +398,6 @@ export async function POST(request: Request) {
         const reader = narrationResult.stream.getReader();
         const decoder = new TextDecoder();
 
-        let fullNarration = "";
-
         try {
           while (true) {
             const { done, value } = await reader.read();
@@ -387,53 +412,12 @@ export async function POST(request: Request) {
               continue;
             }
 
-            fullNarration += text;
-
             controller.enqueue(
               encodeEvent({
                 type: "narration_delta",
                 text,
               })
             );
-          }
-
-          const trimmedNarration = fullNarration.trim();
-
-          if (trimmedNarration) {
-            try {
-              const modelOutput = await extractStoryTurnModelOutput({
-                premise,
-                genre,
-                playerText,
-                narration: trimmedNarration,
-                recentTurns,
-                memoryContext,
-              });
-
-              controller.enqueue(
-                encodeEvent({
-                  type: "state_patch",
-                  statePatch: modelOutput.statePatch,
-                })
-              );
-            } catch (error) {
-              logPatchParseFailure({
-                sessionId,
-                error,
-                narration: trimmedNarration,
-              });
-
-              controller.enqueue(
-                encodeEvent({
-                  type: "state_patch",
-                  statePatch: null,
-                  parseError:
-                    error instanceof Error
-                      ? error.message
-                      : "Unknown state patch parse error.",
-                })
-              );
-            }
           }
 
           controller.enqueue(
@@ -460,6 +444,9 @@ export async function POST(request: Request) {
         "X-Story-Model": narrationResult.model,
         "X-Story-Memory-Entities": String(
           memoryContext?.relevantEntities.length ?? 0
+        ),
+        "X-Story-Memory-Chunks": String(
+          memoryContext?.recentChunkSummaries?.length ?? 0
         ),
         "X-Story-Raw-Turns": String(recentTurns.length),
         "X-Story-Has-Campaign-Summary": memoryContext?.campaignSummary

@@ -3,6 +3,7 @@ import type {
   StoryChunkSummary,
   StoryGenre,
   StoryMemoryContext,
+  StoryMemoryUpdateRequest,
   StoryRecentTurn,
   StorySummaryTurn,
 } from "@/lib/story/types";
@@ -54,6 +55,43 @@ function formatMemoryContext(memoryContext?: StoryMemoryContext) {
       ]
         .filter(Boolean)
         .join("\n")
+    );
+  }
+
+  if (
+    memoryContext.recentChunkSummaries &&
+    memoryContext.recentChunkSummaries.length > 0
+  ) {
+    sections.push(
+      [
+        "Recent story summaries:",
+        ...memoryContext.recentChunkSummaries.map((summary) => {
+          return [
+            `Turns ${summary.turnStartIndex}-${summary.turnEndIndex}:`,
+            `Summary: ${summary.summary}`,
+            summary.keyEvents.length > 0
+              ? [
+                  "Key events:",
+                  ...summary.keyEvents.map((event) => `- ${event}`),
+                ].join("\n")
+              : "",
+            summary.importantEntities.length > 0
+              ? [
+                  "Important entities:",
+                  ...summary.importantEntities.map((entity) => `- ${entity}`),
+                ].join("\n")
+              : "",
+            summary.unresolvedThreads.length > 0
+              ? [
+                  "Unresolved threads:",
+                  ...summary.unresolvedThreads.map((thread) => `- ${thread}`),
+                ].join("\n")
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+        }),
+      ].join("\n\n")
     );
   }
 
@@ -174,6 +212,82 @@ function formatSummaryTurns(turns: StorySummaryTurn[]) {
     .join("\n\n");
 }
 
+function formatMemorySessionState(input: StoryMemoryUpdateRequest) {
+  const state = input.sessionState;
+
+  return [
+    state.currentLocationName
+      ? `Current location: ${state.currentLocationName}`
+      : "Current location: Unknown.",
+    state.playerStatusSummary
+      ? `Player status: ${state.playerStatusSummary}`
+      : "Player status: Unknown.",
+    state.inventory.length > 0
+      ? `Inventory: ${state.inventory.join(", ")}`
+      : "Inventory: empty.",
+    state.conditions.length > 0
+      ? `Conditions: ${state.conditions.join(", ")}`
+      : "Conditions: none.",
+    state.openThreads.length > 0
+      ? [
+          "Open threads:",
+          ...state.openThreads.map((thread) => `- ${thread}`),
+        ].join("\n")
+      : "Open threads: none.",
+  ].join("\n");
+}
+
+function formatExistingMemoryEntities(input: StoryMemoryUpdateRequest) {
+  if (input.existingEntities.length === 0) {
+    return "No existing memory cards provided.";
+  }
+
+  return input.existingEntities
+    .map((entity) => {
+      const aliases =
+        entity.aliases.length > 0
+          ? `Aliases: ${entity.aliases.join(", ")}`
+          : "Aliases: none.";
+
+      const facts =
+        entity.facts.length > 0
+          ? [
+              "Facts:",
+              ...entity.facts.map(
+                (fact) =>
+                  `- [${fact.kind}, confidence ${fact.confidence}] ${fact.text}`
+              ),
+            ].join("\n")
+          : "Facts: none.";
+
+      const openThreads =
+        entity.openThreads.length > 0
+          ? [
+              "Open threads:",
+              ...entity.openThreads.map((thread) => `- ${thread}`),
+            ].join("\n")
+          : "Open threads: none.";
+
+      const lastSeen =
+        typeof entity.lastSeenTurnIndex === "number"
+          ? `Last seen turn: ${entity.lastSeenTurnIndex}`
+          : "Last seen turn: unknown";
+
+      return [
+        `Entity: ${entity.name}`,
+        `Type: ${entity.type}`,
+        aliases,
+        entity.shortDescription
+          ? `Description: ${entity.shortDescription}`
+          : "Description: none.",
+        facts,
+        openThreads,
+        lastSeen,
+      ].join("\n");
+    })
+    .join("\n\n");
+}
+
 export function buildStorySystemPrompt() {
   return [
     "You are the narrator of an interactive text adventure.",
@@ -181,11 +295,22 @@ export function buildStorySystemPrompt() {
     "Respect the player's action and continue the scene logically.",
     "Use the assembled context when it is relevant.",
     "Do not contradict campaign summary, player state, location cards, or entity cards unless the story clearly reveals a contradiction, lie, mistake, or changed situation.",
+
+    "Keep most responses to one short paragraph.",
+    "Aim for 50-100 words by default.",
+    "For simple player actions, respond with one simple scene beat.",
+    "Use longer narration only for major reveals, scene transitions, danger, or major consequences.",
+    "Do not over-explain the scene.",
+    "Leave room for the player to act next.",
+
+    'If the player action is exactly "Continue from here.", advance the current scene naturally without making a major irreversible choice for the player.',
+    "For a continue action, show the next immediate beat, consequence, environmental change, NPC reaction, or passage of time.",
+    "For a continue action, do not decide the player's long-term goal, moral choice, combat tactic, dialogue choice, or destination unless the prior context already clearly committed to it.",
+
     "Do not mention the memory system, entity cards, state patches, summaries, context assembly, debug text, or prompts.",
     "Do not take control away from the player unless consequence demands it.",
     "Do not solve the whole story in one response.",
     "Do not end every response with a question.",
-    "Keep responses between 120 and 220 words unless the moment needs less.",
     "Maintain continuity with the premise, genre/tone, campaign summary, recent raw turns, and relevant world memory.",
     "If the player tries something impossible, respond with a grounded consequence instead of refusing casually.",
   ].join("\n");
@@ -283,14 +408,6 @@ export function buildStatePatchExtractionUserPrompt(input: {
       null,
       2
     ),
-    "",
-    "Rules for entityFactUpdates:",
-    "- Add a fact when the turn changes what is known about a person, place, object, faction, quest, or event.",
-    "- Prefer updating known entities from assembled context instead of creating duplicate entities.",
-    "- If the player accuses someone, mark it as player-belief, not observed.",
-    "- If an NPC says something, mark it as claim unless the narration confirms it.",
-    "- If the narration hints at something uncertain, mark it as rumor.",
-    "- If a new fact contradicts an older-sounding fact, still include it. The app will keep both.",
     "",
     `Story premise: ${input.premise}`,
     `Genre/tone preset: ${input.genre}`,
@@ -417,6 +534,96 @@ export function buildCampaignSummaryUserPrompt(input: {
       : "No previous campaign summary.",
     "",
     "Newest chunk summary:",
+    [
+      `Turns: ${input.chunkSummary.turnStartIndex}-${input.chunkSummary.turnEndIndex}`,
+      `Summary: ${input.chunkSummary.summary}`,
+      "Key events:",
+      input.chunkSummary.keyEvents.length > 0
+        ? input.chunkSummary.keyEvents.map((event) => `- ${event}`).join("\n")
+        : "None.",
+      "Important entities:",
+      input.chunkSummary.importantEntities.length > 0
+        ? input.chunkSummary.importantEntities
+            .map((entity) => `- ${entity}`)
+            .join("\n")
+        : "None.",
+      "Unresolved threads:",
+      input.chunkSummary.unresolvedThreads.length > 0
+        ? input.chunkSummary.unresolvedThreads
+            .map((thread) => `- ${thread}`)
+            .join("\n")
+        : "None.",
+    ].join("\n"),
+  ].join("\n");
+}
+
+export function buildMemoryUpdateSystemPrompt() {
+  return [
+    "You update structured memory for an interactive fiction story.",
+    "You receive a compact chunk summary, current player/world state, and existing memory cards.",
+    "Return only valid JSON.",
+    "Do not invent unsupported facts.",
+    "Prefer updating existing entities by name or alias instead of creating duplicates.",
+    "If a person, place, object, faction, quest, or event matters for future continuity, include it in mentionedEntities.",
+    "Add facts only when the summary supports them.",
+    "Do not delete older contradictory facts. Add the new fact with the correct kind instead.",
+    "Use observed for facts established by narration.",
+    "Use claim for something a character says but the story has not proven.",
+    "Use rumor for uncertain or hearsay information.",
+    "Use player-belief for the player's suspicion, assumption, accusation, or conclusion.",
+    "Use secret only for true information revealed by narration that the player may not know.",
+    "Only update inventory, location, status, and open threads if the summary makes the change clear.",
+    "If nothing changed, return empty arrays and omit optional strings.",
+  ].join("\n");
+}
+
+export function buildMemoryUpdateUserPrompt(input: StoryMemoryUpdateRequest) {
+  return [
+    "Create a structured world-memory update from this completed story summary.",
+    "",
+    "Return JSON in this exact shape:",
+    JSON.stringify(
+      {
+        currentLocationName: "optional current place name",
+        playerStatusSummary: "optional compact player status",
+        inventoryAdd: ["optional item"],
+        inventoryRemove: ["optional item"],
+        playerConditionsAdd: ["optional condition"],
+        playerConditionsRemove: ["optional condition"],
+        mentionedEntities: [
+          {
+            name: "entity name",
+            type: "person | place | object | faction | quest | event",
+            description: "optional short description",
+            aliases: ["optional alias"],
+          },
+        ],
+        entityFactUpdates: [
+          {
+            entityName: "existing or new entity name",
+            fact: "short factual update",
+            kind: "observed | claim | rumor | player-belief | secret",
+            confidence: 0.8,
+          },
+        ],
+        openThreadsAdd: ["optional unresolved thread"],
+        openThreadsResolve: ["optional resolved thread"],
+      },
+      null,
+      2
+    ),
+    "",
+    `Session ID: ${input.sessionId}`,
+    `Premise: ${input.premise || "Unknown."}`,
+    `Genre/tone: ${input.genre}`,
+    "",
+    "Current session state:",
+    formatMemorySessionState(input),
+    "",
+    "Existing memory cards:",
+    formatExistingMemoryEntities(input),
+    "",
+    "Completed chunk summary:",
     [
       `Turns: ${input.chunkSummary.turnStartIndex}-${input.chunkSummary.turnEndIndex}`,
       `Summary: ${input.chunkSummary.summary}`,

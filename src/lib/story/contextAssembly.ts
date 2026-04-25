@@ -2,8 +2,10 @@
 
 import type {
   StoryCampaignSummary,
+  StoryChunkSummary,
   StoryMemoryContext,
   StoryPromptCampaignSummary,
+  StoryPromptChunkSummary,
   StoryPromptMemoryEntity,
   StoryPromptPlayerState,
   StoryRecentTurn,
@@ -120,6 +122,29 @@ function toPromptCampaignSummary(
   };
 }
 
+function toPromptChunkSummaries(input: {
+  chunkSummaries?: StoryChunkSummary[];
+  maxChunkSummaries: number;
+}): StoryPromptChunkSummary[] {
+  if (!input.chunkSummaries || input.chunkSummaries.length === 0) {
+    return [];
+  }
+
+  return [...input.chunkSummaries]
+    .filter((summary) => summary.summary.trim())
+    .sort((a, b) => b.turnEndIndex - a.turnEndIndex)
+    .slice(0, input.maxChunkSummaries)
+    .reverse()
+    .map((summary) => ({
+      turnStartIndex: summary.turnStartIndex,
+      turnEndIndex: summary.turnEndIndex,
+      summary: summary.summary,
+      keyEvents: summary.keyEvents.slice(-8),
+      importantEntities: summary.importantEntities.slice(-12),
+      unresolvedThreads: summary.unresolvedThreads.slice(-8),
+    }));
+}
+
 function toPromptPlayerState(session: StorySession): StoryPromptPlayerState {
   return {
     summary: session.playerStatus.summary,
@@ -136,15 +161,23 @@ export function assembleStoryTurnContext(input: {
   session: StorySession;
   entities: WorldEntity[];
   campaignSummary?: StoryCampaignSummary | null;
+  chunkSummaries?: StoryChunkSummary[];
   playerText: string;
   recentTurns: StoryRecentTurn[];
   maxEntities?: number;
+  maxChunkSummaries?: number;
 }): StoryMemoryContext {
   const maxEntities = input.maxEntities ?? 8;
+  const maxChunkSummaries = input.maxChunkSummaries ?? 3;
 
   const currentLocationEntity = findCurrentLocationEntity({
     session: input.session,
     entities: input.entities,
+  });
+
+  const recentChunkSummaries = toPromptChunkSummaries({
+    chunkSummaries: input.chunkSummaries,
+    maxChunkSummaries,
   });
 
   const recentTurnTexts = input.recentTurns.flatMap((turn) => [
@@ -159,6 +192,13 @@ export function assembleStoryTurnContext(input: {
         ...input.campaignSummary.unresolvedThreads,
       ]
     : [];
+
+  const chunkSummaryTexts = recentChunkSummaries.flatMap((summary) => [
+    summary.summary,
+    ...summary.keyEvents,
+    ...summary.importantEntities,
+    ...summary.unresolvedThreads,
+  ]);
 
   const scoredEntities = input.entities
     .map((entity) => {
@@ -185,6 +225,11 @@ export function assembleStoryTurnContext(input: {
         notes.push("matched active session thread");
       }
 
+      if (entityMatchesAnyText(entity, chunkSummaryTexts)) {
+        score += 40;
+        notes.push("matched recent story summary");
+      }
+
       if (entityMatchesAnyText(entity, campaignTexts)) {
         score += 30;
         notes.push("matched campaign summary");
@@ -201,7 +246,7 @@ export function assembleStoryTurnContext(input: {
       }
 
       if (typeof entity.lastSeenTurnIndex === "number") {
-        score += Math.max(0, 12 - Math.min(12, entity.lastSeenTurnIndex));
+        score += 10;
       }
 
       return {
@@ -239,6 +284,7 @@ export function assembleStoryTurnContext(input: {
     ...(toPromptCampaignSummary(input.campaignSummary)
       ? { campaignSummary: toPromptCampaignSummary(input.campaignSummary) }
       : {}),
+    ...(recentChunkSummaries.length > 0 ? { recentChunkSummaries } : {}),
     playerState: toPromptPlayerState(input.session),
     ...(currentLocationEntity
       ? { currentLocationEntity: toPromptMemoryEntity(currentLocationEntity) }

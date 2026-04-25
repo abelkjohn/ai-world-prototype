@@ -21,38 +21,6 @@ export type WorldFactKind =
   | "player-belief"
   | "secret";
 
-export type WorldFact = {
-  id: string;
-  text: string;
-  kind: WorldFactKind;
-  confidence: number;
-  sourceTurnIds: string[];
-  createdAt: number;
-  updatedAt: number;
-};
-
-export type WorldEntityRelationship = {
-  entityId: string;
-  relation: string;
-  confidence: number;
-};
-
-export type WorldEntity = {
-  id: string;
-  sessionId: string;
-  type: WorldEntityType;
-  name: string;
-  aliases: string[];
-  shortDescription: string;
-  facts: WorldFact[];
-  relationships: WorldEntityRelationship[];
-  lastSeenTurnIndex?: number;
-  lastKnownLocationId?: string;
-  openThreads: string[];
-  createdAt: number;
-  updatedAt: number;
-};
-
 export type PlayerStatus = {
   summary: string;
   inventory: string[];
@@ -77,8 +45,19 @@ export type StorySession = {
 
   playerStatus: PlayerStatus;
   openThreads: string[];
+  world: StoryWorldState;
+};
 
-  world?: StoryWorldState;
+export type StoryRecentTurn = {
+  playerText: string;
+  narratorText: string;
+};
+
+export type StorySummaryTurn = {
+  id: string;
+  index: number;
+  playerText: string;
+  narratorText: string;
 };
 
 export type StoryStatePatchEntityMention = {
@@ -97,7 +76,6 @@ export type StoryStatePatchFactUpdate = {
 
 export type StoryStatePatch = {
   currentLocationName?: string;
-
   playerStatusSummary?: string;
 
   inventoryAdd?: string[];
@@ -107,7 +85,6 @@ export type StoryStatePatch = {
   playerConditionsRemove?: string[];
 
   mentionedEntities?: StoryStatePatchEntityMention[];
-
   entityFactUpdates?: StoryStatePatchFactUpdate[];
 
   openThreadsAdd?: string[];
@@ -116,34 +93,92 @@ export type StoryStatePatch = {
   estimatedTimeAdvance?: string;
 };
 
-export type StoryTurnModelOutput = {
-  narration: string;
-  suggestedActions?: string[];
-  statePatch: StoryStatePatch;
-};
-
 export type StoryTurn = {
   id: string;
   sessionId: string;
   index: number;
+
   playerText: string;
   narratorText: string;
+
   createdAt: number;
   updatedAt: number;
 
   estimatedTimeAdvance?: string;
   mentionedEntityIds?: string[];
+
   statePatch?: StoryStatePatch;
   statePatchApplied?: boolean;
   statePatchParseError?: string;
 };
 
-export type StoryRecentTurn = {
-  playerText: string;
-  narratorText: string;
+export type StoryTurnModelOutput = {
+  narration: string;
+  suggestedActions?: string[];
+  statePatch?: StoryStatePatch;
 };
 
-export type StoryPromptMemoryFact = {
+export type StoryTurnRequest = {
+  sessionId: string;
+  premise: string;
+  genre: StoryGenre | "unknown";
+  playerText: string;
+  recentTurns: StoryRecentTurn[];
+  memoryContext?: StoryMemoryContext;
+};
+
+export type StoryTurnStreamEvent =
+  | {
+      type: "narration_delta";
+      text: string;
+    }
+  | {
+      type: "state_patch";
+      statePatch?: StoryStatePatch;
+      parseError?: string;
+    }
+  | {
+      type: "done";
+    };
+
+export type WorldFact = {
+  id: string;
+  text: string;
+  kind: WorldFactKind;
+  confidence: number;
+  sourceTurnIds: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type WorldEntityRelationship = {
+  entityId: string;
+  relation: string;
+  confidence: number;
+};
+
+export type WorldEntity = {
+  id: string;
+  sessionId: string;
+
+  type: WorldEntityType;
+  name: string;
+  aliases: string[];
+  shortDescription: string;
+
+  facts: WorldFact[];
+  relationships: WorldEntityRelationship[];
+
+  lastSeenTurnIndex?: number;
+  lastKnownLocationId?: string;
+
+  openThreads: string[];
+
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type StoryPromptFact = {
   text: string;
   kind: WorldFactKind;
   confidence: number;
@@ -154,9 +189,17 @@ export type StoryPromptMemoryEntity = {
   type: WorldEntityType;
   name: string;
   aliases: string[];
-  shortDescription: string;
-  facts: StoryPromptMemoryFact[];
+  shortDescription?: string;
+  facts: StoryPromptFact[];
   lastSeenTurnIndex?: number;
+  openThreads: string[];
+};
+
+export type StoryPromptPlayerState = {
+  summary: string;
+  currentLocationName?: string;
+  inventory: string[];
+  conditions: string[];
   openThreads: string[];
 };
 
@@ -167,77 +210,75 @@ export type StoryPromptCampaignSummary = {
   lastCoveredTurnIndex: number;
 };
 
-export type StoryPromptPlayerState = {
-  summary: string;
-  inventory: string[];
-  conditions: string[];
-  currentLocationName?: string;
-  openThreads: string[];
-};
-
-export type StoryMemoryContext = {
-  campaignSummary?: StoryPromptCampaignSummary;
-  playerState?: StoryPromptPlayerState;
-  currentLocationEntity?: StoryPromptMemoryEntity;
-  relevantEntities: StoryPromptMemoryEntity[];
-  openThreads: string[];
-
-  /**
-   * Kept for internal inspection/backward compatibility.
-   * The prompt builder intentionally does not include these notes,
-   * because debug-flavored text does not belong in the story prompt.
-   */
-  retrievalNotes?: string[];
-};
-
-export type StorySummaryTurn = {
-  id?: string;
-  index: number;
-  playerText: string;
-  narratorText: string;
-};
-
-export type StoryChunkSummary = {
-  id: string;
-  sessionId: string;
+export type StoryPromptChunkSummary = {
   turnStartIndex: number;
   turnEndIndex: number;
   summary: string;
   keyEvents: string[];
   importantEntities: string[];
   unresolvedThreads: string[];
+};
+
+export type StoryMemoryContext = {
+  campaignSummary?: StoryPromptCampaignSummary;
+  recentChunkSummaries?: StoryPromptChunkSummary[];
+  playerState?: StoryPromptPlayerState;
+  currentLocationEntity?: StoryPromptMemoryEntity;
+  relevantEntities: StoryPromptMemoryEntity[];
+  openThreads: string[];
+  retrievalNotes: string[];
+};
+
+export type StoryChunkSummary = {
+  id: string;
+  sessionId: string;
+
+  turnStartIndex: number;
+  turnEndIndex: number;
+
+  summary: string;
+  keyEvents: string[];
+  importantEntities: string[];
+  unresolvedThreads: string[];
+
   createdAt: number;
 };
 
 export type StoryChunkSummaryRequest = {
   sessionId: string;
-  premise?: string;
-  genre?: StoryGenre;
+  premise: string;
+  genre: StoryGenre | "unknown";
   turnStartIndex: number;
   turnEndIndex: number;
   turns: StorySummaryTurn[];
-  openThreads?: string[];
+  openThreads: string[];
 };
 
 export type StoryChunkSummaryResponse = {
   ok: true;
   summary: StoryChunkSummary;
+  provider?: string;
+  model?: string;
+  parseError?: string | null;
 };
 
 export type StoryCampaignSummary = {
   sessionId: string;
+
   summary: string;
   majorEvents: string[];
   unresolvedThreads: string[];
+
   lastCoveredTurnIndex: number;
+
   createdAt: number;
   updatedAt: number;
 };
 
 export type StoryCampaignSummaryRequest = {
   sessionId: string;
-  premise?: string;
-  genre?: StoryGenre;
+  premise: string;
+  genre: StoryGenre | "unknown";
   previousSummary?: StoryCampaignSummary | null;
   chunkSummary: StoryChunkSummary;
 };
@@ -245,43 +286,78 @@ export type StoryCampaignSummaryRequest = {
 export type StoryCampaignSummaryResponse = {
   ok: true;
   campaignSummary: StoryCampaignSummary;
+  provider?: string;
+  model?: string;
+  parseError?: string | null;
 };
 
-export type StoryTurnRequest = {
+export type StoryMemorySessionState = {
+  currentLocationName?: string;
+  playerStatusSummary?: string;
+  inventory: string[];
+  conditions: string[];
+  openThreads: string[];
+};
+
+export type StoryMemoryRelevantEntity = {
+  id?: string;
+  name: string;
+  type: WorldEntityType;
+  aliases: string[];
+  shortDescription?: string;
+  facts: {
+    text: string;
+    kind: WorldFactKind;
+    confidence: number;
+  }[];
+  openThreads: string[];
+  lastSeenTurnIndex?: number;
+};
+
+export type StoryMemoryUpdateEntityMention = {
+  name: string;
+  type: WorldEntityType;
+  description?: string;
+  aliases?: string[];
+};
+
+export type StoryMemoryUpdateFactUpdate = {
+  entityName: string;
+  fact: string;
+  kind: WorldFactKind;
+  confidence?: number;
+};
+
+export type StoryMemoryUpdate = {
+  currentLocationName?: string;
+  playerStatusSummary?: string;
+
+  inventoryAdd: string[];
+  inventoryRemove: string[];
+
+  playerConditionsAdd: string[];
+  playerConditionsRemove: string[];
+
+  mentionedEntities: StoryMemoryUpdateEntityMention[];
+  entityFactUpdates: StoryMemoryUpdateFactUpdate[];
+
+  openThreadsAdd: string[];
+  openThreadsResolve: string[];
+};
+
+export type StoryMemoryUpdateRequest = {
   sessionId: string;
   premise?: string;
-  genre?: StoryGenre;
-  playerText: string;
-  recentTurns?: StoryRecentTurn[];
-  memoryContext?: StoryMemoryContext;
+  genre: StoryGenre | "unknown";
+  chunkSummary: StoryChunkSummary;
+  sessionState: StoryMemorySessionState;
+  existingEntities: StoryMemoryRelevantEntity[];
 };
 
-export type StoryTurnResponse = {
+export type StoryMemoryUpdateResponse = {
   ok: true;
-  narration: string;
-  model: string;
-  provider: string;
+  memoryUpdate: StoryMemoryUpdate;
+  parseError?: string | null;
+  provider?: string;
+  model?: string;
 };
-
-export type StoryTurnErrorResponse = {
-  ok: false;
-  error: {
-    code: string;
-    message: string;
-    developerMessage?: string;
-  };
-};
-
-export type StoryTurnStreamEvent =
-  | {
-      type: "narration_delta";
-      text: string;
-    }
-  | {
-      type: "state_patch";
-      statePatch: StoryStatePatch | null;
-      parseError?: string;
-    }
-  | {
-      type: "done";
-    };

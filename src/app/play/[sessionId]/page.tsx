@@ -1,7 +1,7 @@
 "use client";
 
-import type { FormEvent, ReactNode } from "react";
-import { useMemo, useState } from "react";
+import type { FormEvent, KeyboardEvent, ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import type {
@@ -9,23 +9,30 @@ import type {
   StoryCampaignSummaryResponse,
   StoryChunkSummary,
   StoryChunkSummaryResponse,
+  StoryMemoryRelevantEntity,
+  StoryMemorySessionState,
+  StoryMemoryUpdateResponse,
   StoryRecentTurn,
   StorySession,
   StoryStatePatch,
+  StoryTurn,
   StoryTurnStreamEvent,
   WorldEntity,
 } from "@/lib/story/types";
 import { assembleStoryTurnContext } from "@/lib/story/contextAssembly";
 import {
-  applyEntityMemoryFromStatePatch,
-  applyStatePatchToStorySession,
+  applyStoryMemoryUpdate,
   getStoryCampaignSummary,
   getStoryChunkSummaries,
   getStorySession,
+  getStoryTurns,
   getWorldEntities,
   saveStoryCampaignSummary,
   saveStoryChunkSummary,
+  saveStoryTurn,
 } from "@/lib/story/storyStorage";
+
+const CONTINUE_ACTION = "Continue from here.";
 
 type LocalTurn = StoryRecentTurn & {
   id: string;
@@ -44,6 +51,53 @@ function createClientTurnId(index: number) {
   return `turn_${index}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 }
 
+function toLocalTurn(turn: StoryTurn): LocalTurn {
+  return {
+    id: turn.id,
+    index: turn.index,
+    playerText: turn.playerText,
+    narratorText: turn.narratorText,
+    ...(turn.statePatch ? { statePatch: turn.statePatch } : {}),
+    ...(typeof turn.statePatchApplied === "boolean"
+      ? { statePatchApplied: turn.statePatchApplied }
+      : {}),
+    ...(turn.statePatchParseError
+      ? { statePatchParseError: turn.statePatchParseError }
+      : {}),
+  };
+}
+
+function toMemorySessionState(session: StorySession): StoryMemorySessionState {
+  return {
+    currentLocationName: session.currentLocationName ?? "",
+    playerStatusSummary: session.playerStatus.summary,
+    inventory: session.playerStatus.inventory,
+    conditions: session.playerStatus.conditions,
+    openThreads: session.openThreads,
+  };
+}
+
+function toMemoryRelevantEntities(
+  entities: WorldEntity[]
+): StoryMemoryRelevantEntity[] {
+  return entities.map((entity) => ({
+    id: entity.id,
+    name: entity.name,
+    type: entity.type,
+    aliases: entity.aliases,
+    shortDescription: entity.shortDescription,
+    facts: entity.facts.slice(-8).map((fact) => ({
+      text: fact.text,
+      kind: fact.kind,
+      confidence: fact.confidence,
+    })),
+    openThreads: entity.openThreads,
+    ...(typeof entity.lastSeenTurnIndex === "number"
+      ? { lastSeenTurnIndex: entity.lastSeenTurnIndex }
+      : {}),
+  }));
+}
+
 async function readErrorMessage(response: Response) {
   try {
     const json = await response.json();
@@ -52,10 +106,10 @@ async function readErrorMessage(response: Response) {
       return json.error.message;
     }
   } catch {
-    // Response may not be JSON. Naturally, the universe resists structure.
+    // Not JSON. Naturally, because joy is illegal.
   }
 
-  return "The narrator failed to respond.";
+  return "The story could not continue.";
 }
 
 function parseStreamEvent(line: string): StoryTurnStreamEvent | null {
@@ -82,7 +136,7 @@ function EmptyStateText({ children }: { children: ReactNode }) {
 
 function StateList({ items }: { items: string[] }) {
   if (items.length === 0) {
-    return <p className="mt-2 text-sm text-zinc-600">None yet</p>;
+    return <p className="mt-2 text-sm text-zinc-600">None</p>;
   }
 
   return (
@@ -90,12 +144,90 @@ function StateList({ items }: { items: string[] }) {
       {items.map((item) => (
         <li
           key={item}
-          className="rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-sm text-zinc-200"
+          className="rounded-2xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-sm text-zinc-200"
         >
           {item}
         </li>
       ))}
     </ul>
+  );
+}
+
+function StoryTurnCard({ turn }: { turn: LocalTurn }) {
+  return (
+    <article className="flex flex-col gap-4">
+      <div className="ml-auto max-w-[88%] rounded-3xl rounded-br-md border border-zinc-700 bg-zinc-100 px-5 py-4 text-zinc-950 sm:max-w-[82%]">
+        <div className="mb-2 flex items-center justify-between gap-3">
+          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-zinc-500">
+            You
+          </p>
+
+          <span className="text-xs text-zinc-500">Turn {turn.index}</span>
+        </div>
+
+        <p className="whitespace-pre-wrap text-sm leading-6">
+          {turn.playerText}
+        </p>
+      </div>
+
+      <div className="mr-auto max-w-[94%] rounded-3xl rounded-bl-md border border-zinc-800 bg-zinc-950/80 px-5 py-4 shadow-lg sm:max-w-[88%]">
+        <p className="mb-2 text-xs font-semibold uppercase tracking-[0.22em] text-zinc-600">
+          Narrator
+        </p>
+
+        <p className="whitespace-pre-wrap text-sm leading-7 text-zinc-200">
+          {turn.narratorText}
+        </p>
+
+        {turn.statePatchParseError ? (
+          <p className="mt-3 rounded-2xl border border-amber-900/70 bg-amber-950/20 px-3 py-2 text-xs leading-5 text-amber-200">
+            Some world details may not have updated.
+          </p>
+        ) : null}
+      </div>
+    </article>
+  );
+}
+
+function ActiveTurnCard({
+  playerText,
+  narration,
+}: {
+  playerText: string;
+  narration: string;
+}) {
+  return (
+    <article className="flex flex-col gap-4">
+      <div className="ml-auto max-w-[88%] rounded-3xl rounded-br-md border border-zinc-700 bg-zinc-100 px-5 py-4 text-zinc-950 sm:max-w-[82%]">
+        <p className="mb-2 text-xs font-semibold uppercase tracking-[0.22em] text-zinc-500">
+          You
+        </p>
+
+        <p className="whitespace-pre-wrap text-sm leading-6">{playerText}</p>
+      </div>
+
+      <div className="mr-auto max-w-[94%] rounded-3xl rounded-bl-md border border-zinc-800 bg-zinc-950/80 px-5 py-4 shadow-lg sm:max-w-[88%]">
+        <div className="mb-2 flex items-center gap-2">
+          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-zinc-600">
+            Narrator
+          </p>
+
+          {!narration ? (
+            <span className="rounded-full border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-500">
+              Writing
+            </span>
+          ) : null}
+        </div>
+
+        {narration ? (
+          <p className="whitespace-pre-wrap text-sm leading-7 text-zinc-200">
+            {narration}
+          </p>
+        ) : (
+          <p className="text-sm leading-7 text-zinc-500">Writing...</p>
+        )}
+      </div>
+    </article>
   );
 }
 
@@ -105,28 +237,24 @@ function EntityCard({ entity }: { entity: WorldEntity }) {
   return (
     <article className="rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-semibold text-zinc-100">
+        <div className="min-w-0">
+          <h3 className="truncate text-sm font-semibold text-zinc-100">
             {entity.name}
           </h3>
 
-          <p className="mt-1 text-xs capitalize text-zinc-500">
-            {entity.type}
-          </p>
+          {entity.shortDescription ? (
+            <p className="mt-2 text-xs leading-5 text-zinc-400">
+              {entity.shortDescription}
+            </p>
+          ) : null}
         </div>
 
         {typeof entity.lastSeenTurnIndex === "number" ? (
-          <span className="rounded-full border border-zinc-800 px-2 py-1 text-[11px] text-zinc-500">
+          <span className="shrink-0 rounded-full border border-zinc-800 px-2 py-1 text-[11px] text-zinc-500">
             Turn {entity.lastSeenTurnIndex}
           </span>
         ) : null}
       </div>
-
-      {entity.shortDescription ? (
-        <p className="mt-3 text-xs leading-5 text-zinc-400">
-          {entity.shortDescription}
-        </p>
-      ) : null}
 
       {entity.aliases.length > 0 ? (
         <p className="mt-3 text-xs leading-5 text-zinc-500">
@@ -138,79 +266,195 @@ function EntityCard({ entity }: { entity: WorldEntity }) {
         <ul className="mt-3 flex flex-col gap-2">
           {recentFacts.map((fact) => (
             <li key={fact.id} className="text-xs leading-5 text-zinc-400">
-              <span className="text-zinc-600">•</span> [{fact.kind}] {fact.text}
+              <span className="text-zinc-600">•</span> {fact.text}
             </li>
           ))}
         </ul>
-      ) : (
-        <p className="mt-3 text-xs text-zinc-600">No facts yet</p>
-      )}
-    </article>
-  );
-}
-
-function ChunkSummaryCard({ chunk }: { chunk: StoryChunkSummary }) {
-  return (
-    <article className="rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
-      <p className="text-xs uppercase tracking-[0.2em] text-zinc-600">
-        Turns {chunk.turnStartIndex}-{chunk.turnEndIndex}
-      </p>
-
-      <p className="mt-3 text-xs leading-5 text-zinc-300">{chunk.summary}</p>
-
-      {chunk.keyEvents.length > 0 ? (
-        <p className="mt-3 text-xs leading-5 text-zinc-500">
-          Events: {chunk.keyEvents.join("; ")}
-        </p>
-      ) : null}
-
-      {chunk.importantEntities.length > 0 ? (
-        <p className="mt-2 text-xs leading-5 text-zinc-500">
-          Entities: {chunk.importantEntities.join("; ")}
-        </p>
-      ) : null}
-
-      {chunk.unresolvedThreads.length > 0 ? (
-        <p className="mt-2 text-xs leading-5 text-zinc-500">
-          Open: {chunk.unresolvedThreads.join("; ")}
-        </p>
       ) : null}
     </article>
   );
 }
 
-function CampaignSummaryCard({
-  campaignSummary,
+function WorldEntitySection({
+  title,
+  entities,
+  emptyText,
 }: {
-  campaignSummary: StoryCampaignSummary;
+  title: string;
+  entities: WorldEntity[];
+  emptyText: string;
 }) {
   return (
-    <article className="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
-      <p className="text-xs uppercase tracking-[0.2em] text-zinc-600">
-        Covered through turn {campaignSummary.lastCoveredTurnIndex}
-      </p>
+    <section>
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+          {title}
+        </h3>
 
-      <p className="mt-3 text-xs leading-5 text-zinc-300">
-        {campaignSummary.summary}
-      </p>
+        <span className="rounded-full border border-zinc-800 px-2 py-1 text-[11px] text-zinc-500">
+          {entities.length}
+        </span>
+      </div>
 
-      {campaignSummary.majorEvents.length > 0 ? (
-        <p className="mt-3 text-xs leading-5 text-zinc-500">
-          Major events: {campaignSummary.majorEvents.join("; ")}
-        </p>
-      ) : null}
+      {entities.length === 0 ? (
+        <p className="mt-2 text-sm leading-6 text-zinc-600">{emptyText}</p>
+      ) : (
+        <div className="mt-3 flex flex-col gap-3">
+          {entities.map((entity) => (
+            <EntityCard key={entity.id} entity={entity} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
 
-      {campaignSummary.unresolvedThreads.length > 0 ? (
-        <p className="mt-2 text-xs leading-5 text-zinc-500">
-          Open threads: {campaignSummary.unresolvedThreads.join("; ")}
-        </p>
-      ) : null}
-    </article>
+function WorldPanel({
+  session,
+  entities,
+  campaignSummary,
+  onClose,
+}: {
+  session: StorySession;
+  entities: WorldEntity[];
+  campaignSummary: StoryCampaignSummary | null;
+  onClose: () => void;
+}) {
+  const people = entities.filter((entity) => entity.type === "person");
+  const places = entities.filter((entity) => entity.type === "place");
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm">
+      <div className="flex h-full justify-end sm:p-4">
+        <section className="flex h-[100dvh] w-full flex-col overflow-hidden border-zinc-800 bg-zinc-950 shadow-2xl sm:h-full sm:max-w-lg sm:rounded-3xl sm:border">
+          <header className="shrink-0 border-b border-zinc-800 px-5 py-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">
+                  World
+                </p>
+
+                <h2 className="mt-1 text-2xl font-semibold text-zinc-50">
+                  Details
+                </h2>
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-10 rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-50"
+              >
+                Close
+              </button>
+            </div>
+          </header>
+
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))]">
+            <div className="flex flex-col gap-7">
+              <section>
+                <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                  Location
+                </h3>
+
+                <p className="mt-2 text-sm text-zinc-200">
+                  {session.currentLocationName || "Unknown"}
+                </p>
+              </section>
+
+              <section>
+                <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                  Status
+                </h3>
+
+                <p className="mt-2 text-sm leading-6 text-zinc-200">
+                  {session.playerStatus.summary}
+                </p>
+
+                {session.playerStatus.conditions.length > 0 ? (
+                  <div className="mt-4">
+                    <h4 className="text-xs uppercase tracking-[0.2em] text-zinc-700">
+                      Conditions
+                    </h4>
+
+                    <StateList items={session.playerStatus.conditions} />
+                  </div>
+                ) : null}
+              </section>
+
+              <section>
+                <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                  Inventory
+                </h3>
+
+                <StateList items={session.playerStatus.inventory} />
+              </section>
+
+              <section>
+                <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                  Open threads
+                </h3>
+
+                <StateList items={session.openThreads} />
+              </section>
+
+              {campaignSummary ? (
+                <section>
+                  <h3 className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                    Story so far
+                  </h3>
+
+                  <article className="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
+                    <p className="text-sm leading-6 text-zinc-300">
+                      {campaignSummary.summary}
+                    </p>
+
+                    {campaignSummary.majorEvents.length > 0 ? (
+                      <div className="mt-4">
+                        <h4 className="text-xs uppercase tracking-[0.2em] text-zinc-700">
+                          Major events
+                        </h4>
+
+                        <StateList items={campaignSummary.majorEvents} />
+                      </div>
+                    ) : null}
+
+                    {campaignSummary.unresolvedThreads.length > 0 ? (
+                      <div className="mt-4">
+                        <h4 className="text-xs uppercase tracking-[0.2em] text-zinc-700">
+                          Unresolved
+                        </h4>
+
+                        <StateList items={campaignSummary.unresolvedThreads} />
+                      </div>
+                    ) : null}
+                  </article>
+                </section>
+              ) : null}
+
+              <WorldEntitySection
+                title="People"
+                entities={people}
+                emptyText="No people yet."
+              />
+
+              <WorldEntitySection
+                title="Places"
+                entities={places}
+                emptyText="No places yet."
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
   );
 }
 
 export default function StorySessionPage() {
   const params = useParams<{ sessionId: string }>();
+  const storyLogRef = useRef<HTMLDivElement | null>(null);
+  const activeTurnRef = useRef<HTMLDivElement | null>(null);
+  const shouldScrollToActiveTurnRef = useRef(false);
 
   const initialSession = useMemo(() => {
     return getStorySession(params.sessionId);
@@ -220,7 +464,11 @@ export default function StorySessionPage() {
     return getWorldEntities(params.sessionId);
   }, [params.sessionId]);
 
-  const initialSummaries = useMemo(() => {
+  const initialTurns = useMemo(() => {
+    return getStoryTurns(params.sessionId).map(toLocalTurn);
+  }, [params.sessionId]);
+
+  const initialChunkSummaries = useMemo(() => {
     return getStoryChunkSummaries(params.sessionId);
   }, [params.sessionId]);
 
@@ -230,26 +478,56 @@ export default function StorySessionPage() {
 
   const [session, setSession] = useState<StorySession | null>(initialSession);
   const [entities, setEntities] = useState<WorldEntity[]>(initialEntities);
+  const [turns, setTurns] = useState<LocalTurn[]>(initialTurns);
   const [chunkSummaries, setChunkSummaries] =
-    useState<StoryChunkSummary[]>(initialSummaries);
+    useState<StoryChunkSummary[]>(initialChunkSummaries);
   const [campaignSummary, setCampaignSummary] =
     useState<StoryCampaignSummary | null>(initialCampaignSummary);
 
+  const [isWorldOpen, setIsWorldOpen] = useState(false);
+
   const [playerText, setPlayerText] = useState("");
-  const [turns, setTurns] = useState<LocalTurn[]>([]);
   const [activePlayerText, setActivePlayerText] = useState("");
   const [activeNarration, setActiveNarration] = useState("");
-  const [activeStatePatch, setActiveStatePatch] =
-    useState<StoryStatePatch | null>(null);
-  const [activePatchError, setActivePatchError] = useState("");
   const [requestState, setRequestState] = useState<TurnRequestState>({
     status: "idle",
   });
 
+  const isGenerating = requestState.status === "loading";
+  const canContinue = turns.length > 0 && !activePlayerText && !isGenerating;
+
+  useEffect(() => {
+    if (!activePlayerText || !shouldScrollToActiveTurnRef.current) {
+      return;
+    }
+
+    shouldScrollToActiveTurnRef.current = false;
+
+    requestAnimationFrame(() => {
+      activeTurnRef.current?.scrollIntoView({
+        block: "start",
+        behavior: "smooth",
+      });
+    });
+  }, [activePlayerText]);
+
+  useEffect(() => {
+    if (!isWorldOpen) {
+      return;
+    }
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isWorldOpen]);
+
   async function updateCampaignSummary(input: {
     summarySession: StorySession;
     chunkSummary: StoryChunkSummary;
-  }) {
+  }): Promise<StoryCampaignSummary | null> {
     try {
       const response = await fetch("/api/story/summary/campaign", {
         method: "POST",
@@ -269,19 +547,22 @@ export default function StorySessionPage() {
 
       if (!response.ok || !json?.ok) {
         console.error("[story.summary.campaign_failed]", json);
-        return;
+        return null;
       }
 
       const data = json as StoryCampaignSummaryResponse;
 
       const saved = saveStoryCampaignSummary(data.campaignSummary);
       setCampaignSummary(saved);
+
+      return saved;
     } catch (error) {
       console.error("[story.summary.campaign_failed]", error);
+      return null;
     }
   }
 
-  async function maybeCreateChunkSummary(input: {
+  async function maybeCreateChunkSummaryAndUpdateMemory(input: {
     summarySession: StorySession;
     nextTurns: LocalTurn[];
     completedTurnIndex: number;
@@ -300,7 +581,7 @@ export default function StorySessionPage() {
     const turnEndIndex = summaryTurns[summaryTurns.length - 1].index;
 
     try {
-      const response = await fetch("/api/story/summary/chunk", {
+      const summaryResponse = await fetch("/api/story/summary/chunk", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -321,37 +602,111 @@ export default function StorySessionPage() {
         }),
       });
 
-      const json = await response.json();
+      const summaryJson = await summaryResponse.json();
 
-      if (!response.ok || !json?.ok) {
-        console.error("[story.summary.chunk_failed]", json);
+      if (!summaryResponse.ok || !summaryJson?.ok) {
+        console.error("[story.summary.chunk_failed]", summaryJson);
         return;
       }
 
-      const data = json as StoryChunkSummaryResponse;
+      const summaryData = summaryJson as StoryChunkSummaryResponse;
 
-      const summaries = saveStoryChunkSummary(data.summary);
-      setChunkSummaries(summaries);
+      const savedSummaries = saveStoryChunkSummary(summaryData.summary);
+      setChunkSummaries(savedSummaries);
+
+      const savedChunkSummary =
+        savedSummaries.find((summary) => {
+          return (
+            summary.sessionId === summaryData.summary.sessionId &&
+            summary.turnStartIndex === summaryData.summary.turnStartIndex &&
+            summary.turnEndIndex === summaryData.summary.turnEndIndex
+          );
+        }) ?? summaryData.summary;
 
       await updateCampaignSummary({
         summarySession: input.summarySession,
-        chunkSummary: data.summary,
+        chunkSummary: savedChunkSummary,
       });
+
+      const latestSession = getStorySession(input.summarySession.id);
+
+      if (!latestSession) {
+        return;
+      }
+
+      const latestEntities = getWorldEntities(input.summarySession.id);
+
+      const memoryResponse = await fetch("/api/story/memory/extract", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: latestSession.id,
+          premise: latestSession.premise,
+          genre: latestSession.genre,
+          chunkSummary: savedChunkSummary,
+          sessionState: toMemorySessionState(latestSession),
+          existingEntities: toMemoryRelevantEntities(latestEntities),
+        }),
+      });
+
+      const memoryJson = (await memoryResponse.json()) as Partial<
+        StoryMemoryUpdateResponse
+      > & {
+        ok?: boolean;
+      };
+
+      if (!memoryResponse.ok || !memoryJson?.ok || !memoryJson.memoryUpdate) {
+        console.error("[story.memory.extract_failed]", memoryJson);
+        return;
+      }
+
+      const applied = applyStoryMemoryUpdate({
+        sessionId: latestSession.id,
+        memoryUpdate: memoryJson.memoryUpdate,
+        sourceId: `summary:${savedChunkSummary.id}`,
+        lastSeenTurnIndex: savedChunkSummary.turnEndIndex,
+      });
+
+      if (applied.session) {
+        setSession(applied.session);
+      }
+
+      setEntities(applied.entities);
     } catch (error) {
-      console.error("[story.summary.chunk_failed]", error);
+      console.error("[story.memory.pipeline_failed]", error);
     }
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.nativeEvent.isComposing
+    ) {
+      return;
+    }
 
+    if (!playerText.trim() || isGenerating) {
+      return;
+    }
+
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
+
+  async function submitPlayerAction(
+    actionText: string,
+    options?: { clearComposer?: boolean }
+  ) {
     if (!session) {
       return;
     }
 
-    const trimmed = playerText.trim();
+    const trimmed = actionText.trim();
 
-    if (!trimmed || requestState.status === "loading") {
+    if (!trimmed || isGenerating) {
       return;
     }
 
@@ -367,16 +722,21 @@ export default function StorySessionPage() {
       session,
       entities,
       campaignSummary,
+      chunkSummaries,
       playerText: trimmed,
       recentTurns,
     });
 
     setRequestState({ status: "loading" });
-    setPlayerText("");
+
+    if (options?.clearComposer ?? true) {
+      setPlayerText("");
+    }
+
+    shouldScrollToActiveTurnRef.current = true;
+
     setActivePlayerText(trimmed);
     setActiveNarration("");
-    setActiveStatePatch(null);
-    setActivePatchError("");
 
     try {
       const response = await fetch("/api/story/turn", {
@@ -399,7 +759,7 @@ export default function StorySessionPage() {
       }
 
       if (!response.body) {
-        throw new Error("The narrator returned an empty stream.");
+        throw new Error("The story returned an empty response.");
       }
 
       const reader = response.body.getReader();
@@ -407,26 +767,11 @@ export default function StorySessionPage() {
 
       let buffer = "";
       let fullNarration = "";
-      let finalStatePatch: StoryStatePatch | undefined;
-      let finalPatchError = "";
 
       function handleEvent(event: StoryTurnStreamEvent) {
         if (event.type === "narration_delta") {
           fullNarration += event.text;
           setActiveNarration(fullNarration);
-          return;
-        }
-
-        if (event.type === "state_patch") {
-          if (event.statePatch) {
-            finalStatePatch = event.statePatch;
-            setActiveStatePatch(event.statePatch);
-          }
-
-          if (event.parseError) {
-            finalPatchError = event.parseError;
-            setActivePatchError(event.parseError);
-          }
         }
       }
 
@@ -470,70 +815,40 @@ export default function StorySessionPage() {
       const finalNarration = fullNarration.trim();
 
       if (!finalNarration) {
-        throw new Error("The narrator returned an empty response.");
+        throw new Error("The story returned an empty response.");
       }
 
-      let statePatchApplied = false;
-      let latestSession = session;
+      const now = Date.now();
 
-      if (finalStatePatch) {
-        const updatedSession = applyStatePatchToStorySession({
-          sessionId: session.id,
-          statePatch: finalStatePatch,
-        });
-
-        if (updatedSession) {
-          latestSession = updatedSession;
-          setSession(updatedSession);
-          statePatchApplied = true;
-        }
-
-        const entityMemoryResult = applyEntityMemoryFromStatePatch({
-          sessionId: session.id,
-          statePatch: finalStatePatch,
-          turnId,
-          turnIndex,
-        });
-
-        if (entityMemoryResult.session) {
-          latestSession = entityMemoryResult.session;
-          setSession(entityMemoryResult.session);
-        }
-
-        setEntities(entityMemoryResult.entities);
-      }
-
-      const completedTurn: LocalTurn = {
+      const persistedTurn: StoryTurn = {
         id: turnId,
+        sessionId: session.id,
         index: turnIndex,
         playerText: trimmed,
         narratorText: finalNarration,
-        ...(finalStatePatch ? { statePatch: finalStatePatch } : {}),
-        ...(finalPatchError ? { statePatchParseError: finalPatchError } : {}),
-        statePatchApplied,
+        createdAt: now,
+        updatedAt: now,
       };
 
-      const nextTurns = [...turns, completedTurn];
+      const nextTurns = saveStoryTurn(persistedTurn).map(toLocalTurn);
 
       setTurns(nextTurns);
+      setActivePlayerText("");
+      setActiveNarration("");
+      setRequestState({ status: "idle" });
 
-      await maybeCreateChunkSummary({
-        summarySession: latestSession,
+      void maybeCreateChunkSummaryAndUpdateMemory({
+        summarySession: session,
         nextTurns,
         completedTurnIndex: turnIndex,
       });
+    } catch (error) {
+      if (options?.clearComposer ?? true) {
+        setPlayerText(trimmed === CONTINUE_ACTION ? "" : trimmed);
+      }
 
       setActivePlayerText("");
       setActiveNarration("");
-      setActiveStatePatch(null);
-      setActivePatchError("");
-      setRequestState({ status: "idle" });
-    } catch (error) {
-      setPlayerText(trimmed);
-      setActivePlayerText("");
-      setActiveNarration("");
-      setActiveStatePatch(null);
-      setActivePatchError("");
       setRequestState({
         status: "error",
         message:
@@ -544,302 +859,183 @@ export default function StorySessionPage() {
     }
   }
 
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await submitPlayerAction(playerText);
+  }
+
+  async function handleContinueClick() {
+    await submitPlayerAction(CONTINUE_ACTION, {
+      clearComposer: false,
+    });
+  }
+
   if (!session) {
     return (
-      <main className="min-h-screen bg-zinc-950 px-5 py-8 text-zinc-50">
-        <div className="mx-auto max-w-3xl rounded-3xl border border-zinc-800 bg-zinc-900/70 p-8">
+      <main className="flex min-h-[100dvh] items-center justify-center bg-zinc-950 px-5 py-8 text-zinc-50">
+        <div className="w-full max-w-md rounded-3xl border border-zinc-800 bg-zinc-900/70 p-8">
           <p className="text-sm uppercase tracking-[0.3em] text-zinc-500">
             Missing story
           </p>
 
           <h1 className="mt-3 text-3xl font-semibold">Story not found</h1>
 
-          <p className="mt-3 text-sm leading-6 text-zinc-400">
-            This story session does not exist in local storage.
-          </p>
-
           <Link
             href="/play"
-            className="mt-6 inline-flex rounded-full bg-zinc-50 px-5 py-3 text-sm font-medium text-zinc-950 transition hover:bg-zinc-200"
+            className="mt-6 inline-flex min-h-12 items-center rounded-full bg-zinc-50 px-5 py-3 text-sm font-medium text-zinc-950 transition hover:bg-zinc-200"
           >
-            Back to play
+            Back to stories
           </Link>
         </div>
       </main>
     );
   }
 
-  const isGenerating = requestState.status === "loading";
-  const inventory = session.playerStatus.inventory;
-  const conditions = session.playerStatus.conditions;
-  const openThreads = session.openThreads;
+  const shouldShowPremise = turns.length === 0 && !activePlayerText;
 
   return (
-    <main className="min-h-screen bg-zinc-950 px-5 py-8 text-zinc-50">
-      <div className="mx-auto grid max-w-6xl gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <section className="flex min-h-[calc(100vh-4rem)] flex-col rounded-3xl border border-zinc-800 bg-zinc-900/70 p-6 shadow-2xl">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <p className="text-sm uppercase tracking-[0.3em] text-zinc-500">
-                Story session
+    <main className="h-[100dvh] overflow-hidden bg-zinc-950 text-zinc-50">
+      <div className="mx-auto flex h-full max-w-4xl flex-col">
+        <header className="shrink-0 border-b border-zinc-800 bg-zinc-950/95 px-4 py-3 sm:px-6 sm:py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">
+                Playing
               </p>
 
-              <h1 className="mt-3 text-3xl font-semibold tracking-tight">
+              <h1 className="mt-1 truncate text-lg font-semibold tracking-tight sm:text-2xl">
                 {session.title}
               </h1>
 
-              <p className="mt-2 text-sm capitalize text-zinc-500">
+              <p className="mt-1 text-xs capitalize text-zinc-500">
                 {session.genre}
               </p>
             </div>
 
-            <Link
-              href="/play"
-              className="rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-50"
-            >
-              All stories
-            </Link>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsWorldOpen((current) => !current)}
+                className="min-h-10 rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-50"
+              >
+                World
+              </button>
+
+              <Link
+                href="/play"
+                className="min-h-10 rounded-full border border-zinc-800 px-4 py-2 text-sm text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-50"
+              >
+                Stories
+              </Link>
+            </div>
           </div>
+        </header>
 
-          <div className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-950/60 p-5">
-            <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-              Premise
-            </p>
+        <div
+          ref={storyLogRef}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6"
+        >
+          <div className="mx-auto flex max-w-3xl flex-col gap-6 pb-2">
+            {shouldShowPremise ? (
+              <section className="rounded-3xl border border-zinc-800 bg-zinc-900/60 p-5">
+                <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
+                  Premise
+                </p>
 
-            <p className="mt-3 text-sm leading-6 text-zinc-200">
-              {session.premise}
-            </p>
-          </div>
+                <p className="mt-3 text-sm leading-6 text-zinc-300">
+                  {session.premise}
+                </p>
+              </section>
+            ) : null}
 
-          <div className="mt-6 flex flex-1 flex-col gap-4 overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-950/40 p-5">
             {turns.length === 0 && !activePlayerText ? (
-              <EmptyStateText>
-                No turns yet. Type your first action below. The narrator will
-                attempt to make meaning out of it, because apparently even
-                fictional chaos deserves middleware.
-              </EmptyStateText>
+              <div className="rounded-3xl border border-dashed border-zinc-800 bg-zinc-900/40 p-6">
+                <EmptyStateText>What do you do first?</EmptyStateText>
+              </div>
             ) : null}
 
             {turns.map((turn) => (
-              <article key={turn.id} className="flex flex-col gap-3">
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-4">
-                  <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                    You
-                  </p>
-                  <p className="mt-2 text-sm leading-6 text-zinc-100">
-                    {turn.playerText}
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
-                  <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                    Narrator
-                  </p>
-                  <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-zinc-200">
-                    {turn.narratorText}
-                  </p>
-                </div>
-
-                {turn.statePatchParseError ? (
-                  <div className="rounded-2xl border border-amber-900/70 bg-amber-950/20 p-4 text-xs leading-5 text-amber-200">
-                    State patch failed to parse, but narration was saved.
-                  </div>
-                ) : null}
-              </article>
+              <StoryTurnCard key={turn.id} turn={turn} />
             ))}
 
             {activePlayerText ? (
-              <article className="flex flex-col gap-3">
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-4">
-                  <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                    You
-                  </p>
-                  <p className="mt-2 text-sm leading-6 text-zinc-100">
-                    {activePlayerText}
-                  </p>
-                </div>
-
-                <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
-                  <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                    Narrator
-                  </p>
-
-                  {activeNarration ? (
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-zinc-200">
-                      {activeNarration}
-                    </p>
-                  ) : (
-                    <p className="mt-2 text-sm leading-6 text-zinc-500">
-                      The narrator is gathering dramatic fog.
-                    </p>
-                  )}
-                </div>
-
-                {activeStatePatch || activePatchError ? (
-                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950/70 p-4">
-                    <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                      State patch
-                    </p>
-
-                    {activeStatePatch ? (
-                      <pre className="mt-3 overflow-auto whitespace-pre-wrap text-xs leading-5 text-zinc-300">
-                        {JSON.stringify(activeStatePatch, null, 2)}
-                      </pre>
-                    ) : (
-                      <p className="mt-2 text-xs leading-5 text-amber-200">
-                        Patch parse failed. Narration can still continue.
-                      </p>
-                    )}
-                  </div>
-                ) : null}
-              </article>
+              <div ref={activeTurnRef}>
+                <ActiveTurnCard
+                  playerText={activePlayerText}
+                  narration={activeNarration}
+                />
+              </div>
             ) : null}
           </div>
+        </div>
 
-          {requestState.status === "error" ? (
-            <div className="mt-4 rounded-2xl border border-red-900/70 bg-red-950/30 p-4 text-sm text-red-200">
-              {requestState.message}
-            </div>
-          ) : null}
+        {requestState.status === "error" ? (
+          <div className="shrink-0 border-t border-red-900/60 bg-red-950/30 px-4 py-3 text-sm text-red-200 sm:px-6">
+            {requestState.message}
+          </div>
+        ) : null}
 
-          <form onSubmit={handleSubmit} className="mt-4 flex gap-3">
-            <input
+        <form
+          onSubmit={handleSubmit}
+          className="shrink-0 border-t border-zinc-800 bg-zinc-950/95 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:p-4"
+        >
+          <div className="mx-auto flex max-w-3xl items-end gap-2 sm:gap-3">
+            <label className="sr-only" htmlFor="story-action">
+              What do you do?
+            </label>
+
+            <textarea
+              id="story-action"
               value={playerText}
               onChange={(event) => setPlayerText(event.target.value)}
+              onKeyDown={handleComposerKeyDown}
               placeholder="What do you do?"
               disabled={isGenerating}
-              className="min-w-0 flex-1 rounded-full border border-zinc-800 bg-zinc-950 px-5 py-3 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-600 focus:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-50"
+              rows={1}
+              className="max-h-32 min-h-12 min-w-0 flex-1 resize-none rounded-3xl border border-zinc-800 bg-zinc-900 px-5 py-3 text-base leading-6 text-zinc-100 outline-none transition placeholder:text-zinc-600 focus:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
             />
+
+            <button
+              type="button"
+              onClick={handleContinueClick}
+              disabled={!canContinue}
+              className="hidden h-12 rounded-full border border-zinc-700 px-5 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 hover:text-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 sm:inline-flex sm:items-center"
+            >
+              Continue
+            </button>
 
             <button
               type="submit"
               disabled={!playerText.trim() || isGenerating}
-              className="rounded-full bg-zinc-50 px-5 py-3 text-sm font-medium text-zinc-950 transition hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-12 shrink-0 rounded-full bg-zinc-50 px-5 text-sm font-medium text-zinc-950 transition hover:bg-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {isGenerating ? "Writing..." : "Send"}
             </button>
-          </form>
-        </section>
-
-        <aside className="rounded-3xl border border-zinc-800 bg-zinc-900/70 p-6">
-          <h2 className="text-lg font-semibold">World state</h2>
-
-          <div className="mt-5 flex flex-col gap-6">
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Location
-              </p>
-
-              <p className="mt-2 text-sm text-zinc-200">
-                {session.currentLocationName || "Unknown"}
-              </p>
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Status
-              </p>
-
-              <p className="mt-2 text-sm leading-6 text-zinc-200">
-                {session.playerStatus.summary}
-              </p>
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Inventory
-              </p>
-
-              <StateList items={inventory} />
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Conditions
-              </p>
-
-              <StateList items={conditions} />
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Open threads
-              </p>
-
-              <StateList items={openThreads} />
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Campaign summary
-              </p>
-
-              {!campaignSummary ? (
-                <p className="mt-2 text-sm leading-6 text-zinc-600">
-                  None yet. It updates after the first 5-turn chunk summary,
-                  because even pretend worlds need minutes.
-                </p>
-              ) : (
-                <CampaignSummaryCard campaignSummary={campaignSummary} />
-              )}
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Chunk summaries
-              </p>
-
-              {chunkSummaries.length === 0 ? (
-                <p className="mt-2 text-sm leading-6 text-zinc-600">
-                  None yet. A summary appears every 5 turns, because apparently
-                  stories now need compression middleware.
-                </p>
-              ) : (
-                <div className="mt-3 flex flex-col gap-3">
-                  {chunkSummaries.map((chunk) => (
-                    <ChunkSummaryCard key={chunk.id} chunk={chunk} />
-                  ))}
-                </div>
-              )}
-            </section>
-
-            <section>
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Known entities
-              </p>
-
-              {entities.length === 0 ? (
-                <p className="mt-2 text-sm leading-6 text-zinc-600">
-                  None yet. The world has not learned any nouns, tragic but
-                  recoverable.
-                </p>
-              ) : (
-                <div className="mt-3 flex flex-col gap-3">
-                  {entities.map((entity) => (
-                    <EntityCard key={entity.id} entity={entity} />
-                  ))}
-                </div>
-              )}
-            </section>
-
-            <section className="rounded-2xl border border-zinc-800 bg-zinc-950/60 p-4">
-              <p className="text-xs uppercase tracking-[0.25em] text-zinc-600">
-                Patch status
-              </p>
-
-              <p className="mt-2 text-sm text-zinc-200">
-                {activeStatePatch
-                  ? "Parsed, waiting to apply"
-                  : activePatchError
-                    ? "Failed safely"
-                    : isGenerating
-                      ? "Waiting"
-                      : "Ready"}
-              </p>
-            </section>
           </div>
-        </aside>
+
+          <div className="mx-auto mt-2 flex max-w-3xl items-center justify-between gap-3 px-1 text-xs text-zinc-600">
+            <span>{isGenerating ? "Writing..." : "Enter to send"}</span>
+
+            <button
+              type="button"
+              onClick={handleContinueClick}
+              disabled={!canContinue}
+              className="min-h-8 text-xs text-zinc-400 underline-offset-4 transition hover:text-zinc-100 hover:underline disabled:cursor-not-allowed disabled:text-zinc-700 disabled:no-underline sm:hidden"
+            >
+              Continue
+            </button>
+          </div>
+        </form>
       </div>
+
+      {isWorldOpen ? (
+        <WorldPanel
+          session={session}
+          entities={entities}
+          campaignSummary={campaignSummary}
+          onClose={() => setIsWorldOpen(false)}
+        />
+      ) : null}
     </main>
   );
 }

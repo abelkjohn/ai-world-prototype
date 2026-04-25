@@ -5,6 +5,10 @@ import type {
   StoryChunkSummary,
   StoryGenre,
 } from "@/lib/story/types";
+import {
+  buildCampaignSummarySystemPrompt,
+  buildCampaignSummaryUserPrompt,
+} from "@/lib/story/prompts";
 import { createStoryCampaignSummary } from "@/lib/server/storyLlmClient";
 
 export const runtime = "nodejs";
@@ -101,7 +105,7 @@ function cleanChunkSummary(value: unknown): StoryChunkSummary | null {
 
   const id = cleanString(value.id, 200);
   const sessionId = cleanString(value.sessionId, 200);
-  const summary = cleanString(value.summary, 1_200);
+  const summary = cleanString(value.summary, 1_500);
 
   const turnStartIndex =
     typeof value.turnStartIndex === "number" &&
@@ -215,10 +219,15 @@ export async function POST(request: Request) {
 
   try {
     const result = await createStoryCampaignSummary({
-      premise,
-      genre,
+      systemPrompt: buildCampaignSummarySystemPrompt(),
+      userPrompt: buildCampaignSummaryUserPrompt({
+        premise,
+        genre,
+        previousSummary,
+        chunkSummary,
+      }),
+      sessionId,
       previousSummary,
-      chunkSummary,
     });
 
     const now = Date.now();
@@ -226,14 +235,14 @@ export async function POST(request: Request) {
     return NextResponse.json({
       ok: true,
       campaignSummary: {
+        ...result.campaignSummary,
         sessionId,
-        summary: result.summary,
-        majorEvents: result.majorEvents,
-        unresolvedThreads: result.unresolvedThreads,
-        lastCoveredTurnIndex: result.lastCoveredTurnIndex,
-        createdAt: previousSummary?.createdAt ?? now,
+        createdAt: previousSummary?.createdAt ?? result.campaignSummary.createdAt ?? now,
         updatedAt: now,
       },
+      provider: result.provider,
+      model: result.model,
+      parseError: result.parseError ?? null,
     });
   } catch (error) {
     return jsonError({

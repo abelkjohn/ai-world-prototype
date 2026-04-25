@@ -6,11 +6,16 @@ import type {
   StoryChunkSummary,
   StoryGenre,
   StoryMemoryContext,
+  StoryMemoryUpdate,
+  StoryMemoryUpdateEntityMention,
+  StoryMemoryUpdateFactUpdate,
   StoryPromptMemoryEntity,
   StoryRecentTurn,
   StorySession,
   StoryStatePatch,
   StoryStatePatchEntityMention,
+  StoryStatePatchFactUpdate,
+  StoryTurn,
   StoryWorldState,
   WorldEntity,
   WorldEntityRelationship,
@@ -20,6 +25,7 @@ import type {
 } from "@/lib/story/types";
 
 const STORY_SESSIONS_KEY = "ai-dungeon-prototype:story-sessions";
+const STORY_TURNS_KEY = "ai-dungeon-prototype:story-turns";
 const WORLD_ENTITIES_KEY = "ai-dungeon-prototype:world-entities";
 const STORY_CHUNK_SUMMARIES_KEY = "ai-dungeon-prototype:chunk-summaries";
 const STORY_CAMPAIGN_SUMMARIES_KEY =
@@ -61,6 +67,46 @@ function createId(prefix: string) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function safeSetLocalStorage(key: string, value: unknown) {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch (error) {
+    console.error("[storyStorage.localStorage_write_failed]", {
+      key,
+      error,
+    });
+  }
+}
+
+function safeReadJsonArray(key: string) {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(key);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw);
+
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    console.error("[storyStorage.localStorage_read_failed]", {
+      key,
+      error,
+    });
+
+    return [];
+  }
 }
 
 function normalizeTitle(value: string) {
@@ -144,7 +190,10 @@ function normalizeEntityType(value: unknown): WorldEntityType {
 }
 
 function normalizeFactKind(value: unknown): WorldFactKind {
-  if (typeof value === "string" && VALID_FACT_KINDS.has(value as WorldFactKind)) {
+  if (
+    typeof value === "string" &&
+    VALID_FACT_KINDS.has(value as WorldFactKind)
+  ) {
     return value as WorldFactKind;
   }
 
@@ -230,6 +279,110 @@ function normalizeWorldState(value: unknown): StoryWorldState {
   };
 }
 
+function normalizeStatePatchEntityMention(
+  value: unknown
+): StoryStatePatchEntityMention | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const name = cleanString(value.name, 160);
+
+  if (!name) {
+    return null;
+  }
+
+  const description = cleanString(value.description, 500);
+  const aliases = cleanStringList(value.aliases, 20, 160);
+
+  return {
+    name,
+    type: normalizeEntityType(value.type),
+    ...(description ? { description } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
+  };
+}
+
+function normalizeStatePatchFactUpdate(
+  value: unknown
+): StoryStatePatchFactUpdate | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const entityName = cleanString(value.entityName, 160);
+  const fact = cleanString(value.fact, 500);
+
+  if (!entityName || !fact) {
+    return null;
+  }
+
+  return {
+    entityName,
+    fact,
+    kind: normalizeFactKind(value.kind),
+    ...(typeof value.confidence === "number"
+      ? { confidence: normalizeConfidence(value.confidence) }
+      : {}),
+  };
+}
+
+function normalizeStatePatch(value: unknown): StoryStatePatch | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+
+  const currentLocationName = cleanString(value.currentLocationName, 160);
+  const playerStatusSummary = cleanString(value.playerStatusSummary, 420);
+  const estimatedTimeAdvance = cleanString(value.estimatedTimeAdvance, 120);
+
+  const mentionedEntities = Array.isArray(value.mentionedEntities)
+    ? value.mentionedEntities
+        .map(normalizeStatePatchEntityMention)
+        .filter((item): item is StoryStatePatchEntityMention => Boolean(item))
+    : [];
+
+  const entityFactUpdates = Array.isArray(value.entityFactUpdates)
+    ? value.entityFactUpdates
+        .map(normalizeStatePatchFactUpdate)
+        .filter((item): item is StoryStatePatchFactUpdate => Boolean(item))
+    : [];
+
+  const patch: StoryStatePatch = {
+    ...(currentLocationName ? { currentLocationName } : {}),
+    ...(playerStatusSummary ? { playerStatusSummary } : {}),
+
+    inventoryAdd: cleanStringList(value.inventoryAdd),
+    inventoryRemove: cleanStringList(value.inventoryRemove),
+
+    playerConditionsAdd: cleanStringList(value.playerConditionsAdd),
+    playerConditionsRemove: cleanStringList(value.playerConditionsRemove),
+
+    ...(mentionedEntities.length > 0 ? { mentionedEntities } : {}),
+    ...(entityFactUpdates.length > 0 ? { entityFactUpdates } : {}),
+
+    openThreadsAdd: cleanStringList(value.openThreadsAdd, 40, 360),
+    openThreadsResolve: cleanStringList(value.openThreadsResolve, 40, 360),
+
+    ...(estimatedTimeAdvance ? { estimatedTimeAdvance } : {}),
+  };
+
+  const hasMeaningfulPatch =
+    Boolean(patch.currentLocationName) ||
+    Boolean(patch.playerStatusSummary) ||
+    Boolean(patch.estimatedTimeAdvance) ||
+    Boolean(patch.inventoryAdd?.length) ||
+    Boolean(patch.inventoryRemove?.length) ||
+    Boolean(patch.playerConditionsAdd?.length) ||
+    Boolean(patch.playerConditionsRemove?.length) ||
+    Boolean(patch.mentionedEntities?.length) ||
+    Boolean(patch.entityFactUpdates?.length) ||
+    Boolean(patch.openThreadsAdd?.length) ||
+    Boolean(patch.openThreadsResolve?.length);
+
+  return hasMeaningfulPatch ? patch : undefined;
+}
+
 function normalizeStorySession(value: unknown): StorySession | null {
   if (!isRecord(value)) {
     return null;
@@ -263,6 +416,47 @@ function normalizeStorySession(value: unknown): StorySession | null {
     playerStatus: normalizePlayerStatus(value.playerStatus),
     openThreads: cleanStringList(value.openThreads, 40, 360),
     world: normalizeWorldState(value.world),
+  };
+}
+
+function normalizeStoryTurn(value: unknown): StoryTurn | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = cleanString(value.id, 200);
+  const sessionId = cleanString(value.sessionId, 200);
+  const index = normalizeNumber(value.index, 0);
+  const playerText = cleanString(value.playerText, 2_000);
+  const narratorText = cleanString(value.narratorText, 6_000);
+
+  if (!id || !sessionId || !index || !playerText || !narratorText) {
+    return null;
+  }
+
+  const createdAt = normalizeNumber(value.createdAt, Date.now());
+  const updatedAt = normalizeNumber(value.updatedAt, createdAt);
+
+  const estimatedTimeAdvance = cleanString(value.estimatedTimeAdvance, 120);
+  const statePatch = normalizeStatePatch(value.statePatch);
+  const statePatchParseError = cleanString(value.statePatchParseError, 500);
+
+  return {
+    id,
+    sessionId,
+    index,
+    playerText,
+    narratorText,
+    createdAt,
+    updatedAt,
+
+    ...(estimatedTimeAdvance ? { estimatedTimeAdvance } : {}),
+    mentionedEntityIds: cleanStringList(value.mentionedEntityIds, 100, 240),
+    ...(statePatch ? { statePatch } : {}),
+    ...(typeof value.statePatchApplied === "boolean"
+      ? { statePatchApplied: value.statePatchApplied }
+      : {}),
+    ...(statePatchParseError ? { statePatchParseError } : {}),
   };
 }
 
@@ -418,105 +612,47 @@ function normalizeCampaignSummary(value: unknown): StoryCampaignSummary | null {
 }
 
 function saveStorySessions(sessions: StorySession[]) {
-  window.localStorage.setItem(STORY_SESSIONS_KEY, JSON.stringify(sessions));
+  safeSetLocalStorage(STORY_SESSIONS_KEY, sessions);
+}
+
+function getStoredStoryTurns(): StoryTurn[] {
+  return safeReadJsonArray(STORY_TURNS_KEY)
+    .map(normalizeStoryTurn)
+    .filter((turn): turn is StoryTurn => Boolean(turn));
+}
+
+function saveStoryTurns(turns: StoryTurn[]) {
+  safeSetLocalStorage(STORY_TURNS_KEY, turns);
 }
 
 function getStoredWorldEntities(): WorldEntity[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  try {
-    const raw = window.localStorage.getItem(WORLD_ENTITIES_KEY);
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .map(normalizeWorldEntity)
-      .filter((entity): entity is WorldEntity => Boolean(entity));
-  } catch {
-    return [];
-  }
+  return safeReadJsonArray(WORLD_ENTITIES_KEY)
+    .map(normalizeWorldEntity)
+    .filter((entity): entity is WorldEntity => Boolean(entity));
 }
 
 function saveWorldEntities(entities: WorldEntity[]) {
-  window.localStorage.setItem(WORLD_ENTITIES_KEY, JSON.stringify(entities));
+  safeSetLocalStorage(WORLD_ENTITIES_KEY, entities);
 }
 
 function getStoredChunkSummaries(): StoryChunkSummary[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  try {
-    const raw = window.localStorage.getItem(STORY_CHUNK_SUMMARIES_KEY);
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .map(normalizeChunkSummary)
-      .filter((summary): summary is StoryChunkSummary => Boolean(summary));
-  } catch {
-    return [];
-  }
+  return safeReadJsonArray(STORY_CHUNK_SUMMARIES_KEY)
+    .map(normalizeChunkSummary)
+    .filter((summary): summary is StoryChunkSummary => Boolean(summary));
 }
 
 function saveChunkSummaries(summaries: StoryChunkSummary[]) {
-  window.localStorage.setItem(
-    STORY_CHUNK_SUMMARIES_KEY,
-    JSON.stringify(summaries)
-  );
+  safeSetLocalStorage(STORY_CHUNK_SUMMARIES_KEY, summaries);
 }
 
 function getStoredCampaignSummaries(): StoryCampaignSummary[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  try {
-    const raw = window.localStorage.getItem(STORY_CAMPAIGN_SUMMARIES_KEY);
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .map(normalizeCampaignSummary)
-      .filter(
-        (summary): summary is StoryCampaignSummary => Boolean(summary)
-      );
-  } catch {
-    return [];
-  }
+  return safeReadJsonArray(STORY_CAMPAIGN_SUMMARIES_KEY)
+    .map(normalizeCampaignSummary)
+    .filter((summary): summary is StoryCampaignSummary => Boolean(summary));
 }
 
 function saveCampaignSummaries(summaries: StoryCampaignSummary[]) {
-  window.localStorage.setItem(
-    STORY_CAMPAIGN_SUMMARIES_KEY,
-    JSON.stringify(summaries)
-  );
+  safeSetLocalStorage(STORY_CAMPAIGN_SUMMARIES_KEY, summaries);
 }
 
 function createWorldFact(input: {
@@ -919,29 +1055,9 @@ function findCurrentLocationEntity(input: {
 }
 
 export function getStorySessions(): StorySession[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  try {
-    const raw = window.localStorage.getItem(STORY_SESSIONS_KEY);
-
-    if (!raw) {
-      return [];
-    }
-
-    const parsed = JSON.parse(raw);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .map(normalizeStorySession)
-      .filter((session): session is StorySession => Boolean(session));
-  } catch {
-    return [];
-  }
+  return safeReadJsonArray(STORY_SESSIONS_KEY)
+    .map(normalizeStorySession)
+    .filter((session): session is StorySession => Boolean(session));
 }
 
 export function createStorySession(input: {
@@ -979,6 +1095,52 @@ export function createStorySession(input: {
 
 export function getStorySession(sessionId: string) {
   return getStorySessions().find((session) => session.id === sessionId) ?? null;
+}
+
+export function deleteStorySession(sessionId: string) {
+  const id = cleanString(sessionId, 200);
+
+  if (!id) {
+    return;
+  }
+
+  const sessions = getStorySessions().filter((session) => session.id !== id);
+  saveStorySessions(sessions);
+
+  const turns = getStoredStoryTurns().filter((turn) => turn.sessionId !== id);
+  saveStoryTurns(turns);
+
+  const entities = getStoredWorldEntities().filter(
+    (entity) => entity.sessionId !== id
+  );
+  saveWorldEntities(entities);
+
+  const chunkSummaries = getStoredChunkSummaries().filter(
+    (summary) => summary.sessionId !== id
+  );
+  saveChunkSummaries(chunkSummaries);
+
+  const campaignSummaries = getStoredCampaignSummaries().filter(
+    (summary) => summary.sessionId !== id
+  );
+  saveCampaignSummaries(campaignSummaries);
+}
+
+export function getStoryTurns(sessionId: string) {
+  return getStoredStoryTurns()
+    .filter((turn) => turn.sessionId === sessionId)
+    .sort((a, b) => a.index - b.index || a.createdAt - b.createdAt);
+}
+
+export function saveStoryTurn(turn: StoryTurn) {
+  const existing = getStoredStoryTurns();
+
+  const withoutDuplicate = existing.filter((item) => item.id !== turn.id);
+  const next = [...withoutDuplicate, turn];
+
+  saveStoryTurns(next);
+
+  return getStoryTurns(turn.sessionId);
 }
 
 export function getWorldEntities(sessionId: string) {
@@ -1099,6 +1261,404 @@ export function applyStatePatchToStorySession(input: {
   saveStorySessions(nextSessions);
 
   return updatedSession;
+}
+
+function normalizeMemoryUpdateEntityMention(
+  value: unknown
+): StoryMemoryUpdateEntityMention | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const name = cleanString(value.name, 160);
+
+  if (!name) {
+    return null;
+  }
+
+  const description = cleanString(value.description, 500);
+  const aliases = cleanStringList(value.aliases, 20, 160);
+
+  return {
+    name,
+    type: normalizeEntityType(value.type),
+    ...(description ? { description } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
+  };
+}
+
+function normalizeMemoryUpdateFactUpdate(
+  value: unknown
+): StoryMemoryUpdateFactUpdate | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const entityName = cleanString(value.entityName, 160);
+  const fact = cleanString(value.fact, 500);
+
+  if (!entityName || !fact) {
+    return null;
+  }
+
+  return {
+    entityName,
+    fact,
+    kind: normalizeFactKind(value.kind),
+    ...(typeof value.confidence === "number"
+      ? { confidence: normalizeConfidence(value.confidence) }
+      : {}),
+  };
+}
+
+function normalizeStoryMemoryUpdateForStorage(
+  value: unknown
+): StoryMemoryUpdate {
+  if (!isRecord(value)) {
+    return {
+      inventoryAdd: [],
+      inventoryRemove: [],
+      playerConditionsAdd: [],
+      playerConditionsRemove: [],
+      mentionedEntities: [],
+      entityFactUpdates: [],
+      openThreadsAdd: [],
+      openThreadsResolve: [],
+    };
+  }
+
+  const currentLocationName = cleanString(value.currentLocationName, 160);
+  const playerStatusSummary = cleanString(value.playerStatusSummary, 420);
+
+  const mentionedEntities = Array.isArray(value.mentionedEntities)
+    ? value.mentionedEntities
+        .map(normalizeMemoryUpdateEntityMention)
+        .filter(
+          (item): item is StoryMemoryUpdateEntityMention => Boolean(item)
+        )
+    : [];
+
+  const entityFactUpdates = Array.isArray(value.entityFactUpdates)
+    ? value.entityFactUpdates
+        .map(normalizeMemoryUpdateFactUpdate)
+        .filter((item): item is StoryMemoryUpdateFactUpdate => Boolean(item))
+    : [];
+
+  return {
+    ...(currentLocationName ? { currentLocationName } : {}),
+    ...(playerStatusSummary ? { playerStatusSummary } : {}),
+
+    inventoryAdd: cleanStringList(value.inventoryAdd),
+    inventoryRemove: cleanStringList(value.inventoryRemove),
+
+    playerConditionsAdd: cleanStringList(value.playerConditionsAdd),
+    playerConditionsRemove: cleanStringList(value.playerConditionsRemove),
+
+    mentionedEntities,
+    entityFactUpdates,
+
+    openThreadsAdd: cleanStringList(value.openThreadsAdd, 40, 360),
+    openThreadsResolve: cleanStringList(value.openThreadsResolve, 40, 360),
+  };
+}
+
+function buildEntityMentionsFromMemoryUpdate(
+  memoryUpdate: StoryMemoryUpdate
+): StoryMemoryUpdateEntityMention[] {
+  const mentions = [...memoryUpdate.mentionedEntities];
+
+  const currentLocationName = cleanString(memoryUpdate.currentLocationName, 160);
+
+  if (currentLocationName) {
+    const alreadyMentioned = mentions.some((mention) => {
+      return normalizeKey(mention.name) === normalizeKey(currentLocationName);
+    });
+
+    if (!alreadyMentioned) {
+      mentions.unshift({
+        name: currentLocationName,
+        type: "place",
+        description: "Current location.",
+      });
+    }
+  }
+
+  return mentions;
+}
+
+function applyStoryMemoryUpdateToSession(input: {
+  sessionId: string;
+  memoryUpdate: StoryMemoryUpdate;
+}): StorySession | null {
+  const sessions = getStorySessions();
+  const sessionIndex = sessions.findIndex(
+    (session) => session.id === input.sessionId
+  );
+
+  if (sessionIndex < 0) {
+    return null;
+  }
+
+  const session = sessions[sessionIndex];
+  const memoryUpdate = input.memoryUpdate;
+
+  const inventoryAfterRemoval = removeStrings(
+    session.playerStatus.inventory,
+    memoryUpdate.inventoryRemove
+  );
+
+  const inventory = addUniqueStrings(
+    inventoryAfterRemoval,
+    memoryUpdate.inventoryAdd
+  );
+
+  const conditionsAfterRemoval = removeStrings(
+    session.playerStatus.conditions,
+    memoryUpdate.playerConditionsRemove
+  );
+
+  const conditions = addUniqueStrings(
+    conditionsAfterRemoval,
+    memoryUpdate.playerConditionsAdd
+  );
+
+  const openThreadsAfterResolve = removeStrings(
+    session.openThreads,
+    memoryUpdate.openThreadsResolve
+  );
+
+  const openThreads = addUniqueStrings(
+    openThreadsAfterResolve,
+    memoryUpdate.openThreadsAdd
+  );
+
+  const playerStatusSummary = cleanString(
+    memoryUpdate.playerStatusSummary,
+    420
+  );
+
+  const currentLocationName = cleanString(
+    memoryUpdate.currentLocationName,
+    160
+  );
+
+  const updatedSession: StorySession = {
+    ...session,
+    updatedAt: Date.now(),
+
+    ...(currentLocationName ? { currentLocationName } : {}),
+
+    playerStatus: {
+      summary: playerStatusSummary || session.playerStatus.summary,
+      inventory,
+      conditions,
+    },
+
+    openThreads,
+  };
+
+  const nextSessions = [...sessions];
+  nextSessions[sessionIndex] = updatedSession;
+
+  saveStorySessions(nextSessions);
+
+  return updatedSession;
+}
+
+export function applyStoryMemoryUpdate(input: {
+  sessionId: string;
+  memoryUpdate: StoryMemoryUpdate | unknown;
+  sourceId?: string;
+  lastSeenTurnIndex?: number;
+}): {
+  session: StorySession | null;
+  entities: WorldEntity[];
+} {
+  const sessionId = cleanString(input.sessionId, 200);
+
+  if (!sessionId) {
+    return {
+      session: null,
+      entities: [],
+    };
+  }
+
+  const memoryUpdate = normalizeStoryMemoryUpdateForStorage(
+    input.memoryUpdate
+  );
+
+  const sourceId = cleanString(input.sourceId, 240) || createId("memory_source");
+
+  const lastSeenTurnIndex =
+    typeof input.lastSeenTurnIndex === "number" &&
+    Number.isFinite(input.lastSeenTurnIndex)
+      ? input.lastSeenTurnIndex
+      : undefined;
+
+  applyStoryMemoryUpdateToSession({
+    sessionId,
+    memoryUpdate,
+  });
+
+  let allEntities = getStoredWorldEntities();
+  const now = Date.now();
+
+  const mentions = buildEntityMentionsFromMemoryUpdate(memoryUpdate);
+
+  for (const mention of mentions) {
+    const name = cleanString(mention.name, 160);
+
+    if (!name) {
+      continue;
+    }
+
+    const aliases = cleanStringList(mention.aliases, 20, 160);
+    const shortDescription = cleanString(mention.description, 500);
+    const entityType = normalizeEntityType(mention.type);
+
+    const existingIndex = findEntityIndexByNameOrAlias({
+      entities: allEntities,
+      sessionId,
+      name,
+      aliases,
+    });
+
+    if (existingIndex >= 0) {
+      const existing = allEntities[existingIndex];
+
+      const aliasCandidates = [name, ...aliases].filter((alias) => {
+        return normalizeKey(alias) !== normalizeKey(existing.name);
+      });
+
+      let updated: WorldEntity = {
+        ...existing,
+        aliases: addUniqueStrings(existing.aliases, aliasCandidates),
+        shortDescription: existing.shortDescription || shortDescription,
+        ...(typeof lastSeenTurnIndex === "number"
+          ? { lastSeenTurnIndex }
+          : {}),
+        updatedAt: now,
+      };
+
+      if (shortDescription) {
+        updated = addOrUpdateFact({
+          entity: updated,
+          text: shortDescription,
+          kind: "observed",
+          confidence: 0.75,
+          sourceTurnId: sourceId,
+        });
+      }
+
+      allEntities[existingIndex] = updated;
+      continue;
+    }
+
+    let entity: WorldEntity = {
+      id: createId("entity"),
+      sessionId,
+      type: entityType,
+      name,
+      aliases: aliases.filter((alias) => {
+        return normalizeKey(alias) !== normalizeKey(name);
+      }),
+      shortDescription,
+      facts: [],
+      relationships: [],
+      ...(typeof lastSeenTurnIndex === "number" ? { lastSeenTurnIndex } : {}),
+      openThreads: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (shortDescription) {
+      entity = addOrUpdateFact({
+        entity,
+        text: shortDescription,
+        kind: "observed",
+        confidence: 0.75,
+        sourceTurnId: sourceId,
+      });
+    }
+
+    allEntities.push(entity);
+  }
+
+  for (const factUpdate of memoryUpdate.entityFactUpdates) {
+    const entityName = cleanString(factUpdate.entityName, 160);
+    const fact = cleanString(factUpdate.fact, 500);
+
+    if (!entityName || !fact) {
+      continue;
+    }
+
+    const existingIndex = findEntityIndexByNameOrAlias({
+      entities: allEntities,
+      sessionId,
+      name: entityName,
+    });
+
+    if (existingIndex >= 0) {
+      const existing = allEntities[existingIndex];
+
+      allEntities[existingIndex] = addOrUpdateFact({
+        entity: {
+          ...existing,
+          ...(typeof lastSeenTurnIndex === "number"
+            ? { lastSeenTurnIndex }
+            : {}),
+        },
+        text: fact,
+        kind: normalizeFactKind(factUpdate.kind),
+        confidence: factUpdate.confidence,
+        sourceTurnId: sourceId,
+      });
+
+      continue;
+    }
+
+    let entity: WorldEntity = {
+      id: createId("entity"),
+      sessionId,
+      type: "event",
+      name: entityName,
+      aliases: [],
+      shortDescription: "",
+      facts: [],
+      relationships: [],
+      ...(typeof lastSeenTurnIndex === "number" ? { lastSeenTurnIndex } : {}),
+      openThreads: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    entity = addOrUpdateFact({
+      entity,
+      text: fact,
+      kind: normalizeFactKind(factUpdate.kind),
+      confidence: factUpdate.confidence,
+      sourceTurnId: sourceId,
+    });
+
+    allEntities.push(entity);
+  }
+
+  allEntities = mergeDuplicateEntitiesForSession({
+    entities: allEntities,
+    sessionId,
+  });
+
+  saveWorldEntities(allEntities);
+
+  const session = syncSessionEntities({
+    sessionId,
+    entities: allEntities,
+  });
+
+  return {
+    session,
+    entities: getWorldEntities(sessionId),
+  };
 }
 
 export function applyEntityMemoryFromStatePatch(input: {

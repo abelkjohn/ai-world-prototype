@@ -4,6 +4,10 @@ import type {
   StoryGenre,
   StorySummaryTurn,
 } from "@/lib/story/types";
+import {
+  buildChunkSummarySystemPrompt,
+  buildChunkSummaryUserPrompt,
+} from "@/lib/story/prompts";
 import { createStoryChunkSummary } from "@/lib/server/storyLlmClient";
 
 export const runtime = "nodejs";
@@ -111,6 +115,7 @@ function cleanTurn(value: unknown): StorySummaryTurn | null {
       ? raw.index
       : 0;
 
+  const id = cleanString(raw.id, 200) || createId("turn");
   const playerText = cleanString(raw.playerText, MAX_TURN_TEXT_LENGTH);
   const narratorText = cleanString(raw.narratorText, MAX_TURN_TEXT_LENGTH);
 
@@ -119,7 +124,7 @@ function cleanTurn(value: unknown): StorySummaryTurn | null {
   }
 
   return {
-    ...(typeof raw.id === "string" ? { id: cleanString(raw.id, 200) } : {}),
+    id,
     index,
     playerText,
     narratorText,
@@ -184,27 +189,33 @@ export async function POST(request: Request) {
 
   try {
     const result = await createStoryChunkSummary({
-      premise,
-      genre,
+      systemPrompt: buildChunkSummarySystemPrompt(),
+      userPrompt: buildChunkSummaryUserPrompt({
+        premise,
+        genre,
+        turnStartIndex,
+        turnEndIndex,
+        turns,
+        openThreads,
+      }),
+      sessionId,
       turnStartIndex,
       turnEndIndex,
-      turns,
-      openThreads,
     });
 
     return NextResponse.json({
       ok: true,
       summary: {
-        id: createId("summary"),
+        ...result.summary,
         sessionId,
         turnStartIndex,
         turnEndIndex,
-        summary: result.summary,
-        keyEvents: result.keyEvents,
-        importantEntities: result.importantEntities,
-        unresolvedThreads: result.unresolvedThreads,
-        createdAt: Date.now(),
+        id: result.summary.id || createId("summary"),
+        createdAt: result.summary.createdAt || Date.now(),
       },
+      provider: result.provider,
+      model: result.model,
+      parseError: result.parseError ?? null,
     });
   } catch (error) {
     return jsonError({

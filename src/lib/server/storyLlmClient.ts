@@ -3,57 +3,32 @@ import "server-only";
 import type {
   StoryCampaignSummary,
   StoryChunkSummary,
-  StoryGenre,
-  StoryMemoryContext,
-  StoryRecentTurn,
+  StoryMemoryUpdate,
   StoryStatePatch,
-  StoryStatePatchEntityMention,
-  StoryStatePatchFactUpdate,
-  StorySummaryTurn,
-  StoryTurnModelOutput,
   WorldEntityType,
   WorldFactKind,
 } from "@/lib/story/types";
-import {
-  buildCampaignSummarySystemPrompt,
-  buildCampaignSummaryUserPrompt,
-  buildChunkSummarySystemPrompt,
-  buildChunkSummaryUserPrompt,
-  buildStatePatchExtractionSystemPrompt,
-  buildStatePatchExtractionUserPrompt,
-} from "@/lib/story/prompts";
-import { getStoryLlmConfig, assertStoryLlmConfig } from "./storyLlmConfig";
 
-export type ChatMessage = {
+type StoryLlmProvider = "deepinfra" | "openai";
+
+type StoryChatMessage = {
   role: "system" | "user" | "assistant";
   content: string;
 };
 
-type ChatCompletionResponse = {
-  choices?: {
-    message?: {
-      content?: string;
-    };
-  }[];
-  error?: {
-    message?: string;
-    type?: string;
-    code?: string;
-  };
+type StoryProviderConfig = {
+  provider: StoryLlmProvider;
+  model: string;
+  apiKey: string;
+  url: string;
 };
 
-type ChatCompletionStreamChunk = {
+type OpenAiCompatibleStreamChunk = {
   choices?: {
     delta?: {
       content?: string;
     };
-    finish_reason?: string | null;
   }[];
-  error?: {
-    message?: string;
-    type?: string;
-    code?: string;
-  };
 };
 
 const VALID_ENTITY_TYPES = new Set<WorldEntityType>([
@@ -73,25 +48,49 @@ const VALID_FACT_KINDS = new Set<WorldFactKind>([
   "secret",
 ]);
 
-function getProviderErrorMessage(value: unknown, fallback: string) {
-  if (!value || typeof value !== "object") {
-    return fallback;
+function getStoryProviderConfig(): StoryProviderConfig {
+  const provider =
+    process.env.STORY_LLM_PROVIDER ||
+    process.env.LLM_PROVIDER ||
+    (process.env.DEEPINFRA_API_KEY ? "deepinfra" : "openai");
+
+  if (provider === "deepinfra") {
+    const apiKey = process.env.DEEPINFRA_API_KEY;
+
+    if (!apiKey) {
+      throw new Error("Missing DEEPINFRA_API_KEY.");
+    }
+
+    return {
+      provider: "deepinfra",
+      model:
+        process.env.STORY_LLM_MODEL ||
+        process.env.LLM_MODEL ||
+        "meta-llama/Meta-Llama-3.1-8B-Instruct",
+      apiKey,
+      url: "https://api.deepinfra.com/v1/openai/chat/completions",
+    };
   }
 
-  const error = (value as ChatCompletionResponse).error;
+  const apiKey = process.env.OPENAI_API_KEY;
 
-  if (typeof error?.message === "string" && error.message.trim()) {
-    return error.message;
+  if (!apiKey) {
+    throw new Error("Missing OPENAI_API_KEY.");
   }
 
-  return fallback;
+  return {
+    provider: "openai",
+    model:
+      process.env.STORY_LLM_MODEL ||
+      process.env.OPENAI_MODEL ||
+      process.env.LLM_MODEL ||
+      "gpt-4o-mini",
+    apiKey,
+    url: "https://api.openai.com/v1/chat/completions",
+  };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function cleanString(value: unknown, maxLength = 1_000) {
+function cleanString(value: unknown, maxLength = 500) {
   if (typeof value !== "string") {
     return "";
   }
@@ -99,243 +98,83 @@ function cleanString(value: unknown, maxLength = 1_000) {
   return value.trim().replace(/\s+/g, " ").slice(0, maxLength);
 }
 
-function cleanStringList(value: unknown, maxItems = 12, maxLength = 240) {
+function cleanStringList(value: unknown, maxItems = 40, maxLength = 240) {
   if (!Array.isArray(value)) {
-    return undefined;
+    return [];
   }
 
-  const cleaned = value
+  return value
     .map((item) => cleanString(item, maxLength))
     .filter(Boolean)
     .slice(0, maxItems);
-
-  return cleaned.length > 0 ? cleaned : undefined;
 }
 
-function cleanRequiredStringList(
-  value: unknown,
-  maxItems = 12,
-  maxLength = 240
-) {
-  return cleanStringList(value, maxItems, maxLength) ?? [];
+function cleanEntityType(value: unknown): WorldEntityType {
+  if (typeof value === "string" && VALID_ENTITY_TYPES.has(value as WorldEntityType)) {
+    return value as WorldEntityType;
+  }
+
+  return "event";
+}
+
+function cleanFactKind(value: unknown): WorldFactKind {
+  if (typeof value === "string" && VALID_FACT_KINDS.has(value as WorldFactKind)) {
+    return value as WorldFactKind;
+  }
+
+  return "observed";
+}
+
+function cleanNumber(value: unknown, fallback = 0) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  return fallback;
 }
 
 function cleanConfidence(value: unknown) {
-  if (typeof value !== "number" || Number.isNaN(value)) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
     return undefined;
   }
 
   return Math.max(0, Math.min(1, value));
 }
 
-function cleanEntityMention(
-  value: unknown
-): StoryStatePatchEntityMention | null {
-  if (!isRecord(value)) {
-    return null;
-  }
+function extractJsonObjectFromText(text: string) {
+  const trimmed = text.trim();
 
-  const name = cleanString(value.name, 160);
-
-  if (!name) {
-    return null;
-  }
-
-  const rawType = cleanString(value.type, 80);
-  const type = VALID_ENTITY_TYPES.has(rawType as WorldEntityType)
-    ? (rawType as WorldEntityType)
-    : "event";
-
-  const description = cleanString(value.description, 360);
-  const aliases = cleanStringList(value.aliases, 8, 120);
-
-  return {
-    name,
-    type,
-    ...(description ? { description } : {}),
-    ...(aliases ? { aliases } : {}),
-  };
-}
-
-function cleanFactUpdate(value: unknown): StoryStatePatchFactUpdate | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-
-  const entityName = cleanString(value.entityName, 160);
-  const fact = cleanString(value.fact, 420);
-
-  if (!entityName || !fact) {
-    return null;
-  }
-
-  const rawKind = cleanString(value.kind, 80);
-  const kind = VALID_FACT_KINDS.has(rawKind as WorldFactKind)
-    ? (rawKind as WorldFactKind)
-    : "observed";
-
-  const confidence = cleanConfidence(value.confidence);
-
-  return {
-    entityName,
-    fact,
-    kind,
-    ...(typeof confidence === "number" ? { confidence } : {}),
-  };
-}
-
-function cleanStatePatch(value: unknown): StoryStatePatch {
-  if (!isRecord(value)) {
-    return {};
-  }
-
-  const currentLocationName = cleanString(value.currentLocationName, 160);
-  const playerStatusSummary = cleanString(value.playerStatusSummary, 420);
-  const estimatedTimeAdvance = cleanString(value.estimatedTimeAdvance, 120);
-
-  const inventoryAdd = cleanStringList(value.inventoryAdd);
-  const inventoryRemove = cleanStringList(value.inventoryRemove);
-
-  const playerConditionsAdd = cleanStringList(value.playerConditionsAdd);
-  const playerConditionsRemove = cleanStringList(value.playerConditionsRemove);
-
-  const openThreadsAdd = cleanStringList(value.openThreadsAdd, 12, 360);
-  const openThreadsResolve = cleanStringList(value.openThreadsResolve, 12, 360);
-
-  const mentionedEntities = Array.isArray(value.mentionedEntities)
-    ? value.mentionedEntities
-        .map(cleanEntityMention)
-        .filter((item): item is StoryStatePatchEntityMention => Boolean(item))
-        .slice(0, 12)
-    : undefined;
-
-  const entityFactUpdates = Array.isArray(value.entityFactUpdates)
-    ? value.entityFactUpdates
-        .map(cleanFactUpdate)
-        .filter((item): item is StoryStatePatchFactUpdate => Boolean(item))
-        .slice(0, 16)
-    : undefined;
-
-  return {
-    ...(currentLocationName ? { currentLocationName } : {}),
-    ...(playerStatusSummary ? { playerStatusSummary } : {}),
-
-    ...(inventoryAdd ? { inventoryAdd } : {}),
-    ...(inventoryRemove ? { inventoryRemove } : {}),
-
-    ...(playerConditionsAdd ? { playerConditionsAdd } : {}),
-    ...(playerConditionsRemove ? { playerConditionsRemove } : {}),
-
-    ...(mentionedEntities && mentionedEntities.length > 0
-      ? { mentionedEntities }
-      : {}),
-    ...(entityFactUpdates && entityFactUpdates.length > 0
-      ? { entityFactUpdates }
-      : {}),
-
-    ...(openThreadsAdd ? { openThreadsAdd } : {}),
-    ...(openThreadsResolve ? { openThreadsResolve } : {}),
-
-    ...(estimatedTimeAdvance ? { estimatedTimeAdvance } : {}),
-  };
-}
-
-function parseJsonObjectFromText(raw: string) {
-  const trimmed = raw.trim();
+  const withoutFence = trimmed
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
 
   try {
-    return JSON.parse(trimmed);
+    return JSON.parse(withoutFence);
   } catch {
-    // Some models wrap JSON in prose or fences because instructions are apparently decorative.
-  }
+    const firstBrace = withoutFence.indexOf("{");
+    const lastBrace = withoutFence.lastIndexOf("}");
 
-  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-
-  if (fencedMatch?.[1]) {
-    return JSON.parse(fencedMatch[1].trim());
-  }
-
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-  }
-
-  throw new Error("No JSON object found in model output.");
-}
-
-function parseStoryTurnModelOutput(input: {
-  rawText: string;
-  fallbackNarration: string;
-}): StoryTurnModelOutput {
-  const parsed = parseJsonObjectFromText(input.rawText);
-
-  if (!isRecord(parsed)) {
-    throw new Error("Parsed model output was not an object.");
-  }
-
-  const rawStatePatch = parsed.statePatch;
-
-  if (!isRecord(rawStatePatch)) {
-    throw new Error("Parsed model output did not include a statePatch object.");
-  }
-
-  const suggestedActions = cleanStringList(parsed.suggestedActions, 4, 160);
-
-  return {
-    narration: input.fallbackNarration,
-    ...(suggestedActions ? { suggestedActions } : {}),
-    statePatch: cleanStatePatch(rawStatePatch),
-  };
-}
-
-function parseOpenAiStyleSseChunk(rawChunk: string) {
-  const contentParts: string[] = [];
-
-  const lines = rawChunk
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  for (const line of lines) {
-    if (!line.startsWith("data:")) {
-      continue;
+    if (firstBrace < 0 || lastBrace <= firstBrace) {
+      throw new Error("No JSON object found in model response.");
     }
 
-    const data = line.replace(/^data:\s*/, "");
-
-    if (!data || data === "[DONE]") {
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(data) as ChatCompletionStreamChunk;
-      const content = parsed.choices?.[0]?.delta?.content;
-
-      if (typeof content === "string") {
-        contentParts.push(content);
-      }
-    } catch {
-      // Streaming chunks are grubby little fragments. Keep going.
-    }
+    return JSON.parse(withoutFence.slice(firstBrace, lastBrace + 1));
   }
-
-  return contentParts.join("");
 }
 
-export async function createStoryNarration(input: {
-  messages: ChatMessage[];
+async function createChatCompletionText(input: {
+  messages: StoryChatMessage[];
+  temperature?: number;
 }): Promise<{
-  narration: string;
-  provider: string;
+  text: string;
+  provider: StoryLlmProvider;
   model: string;
 }> {
-  const config = getStoryLlmConfig();
+  const config = getStoryProviderConfig();
 
-  assertStoryLlmConfig(config);
-
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
+  const response = await fetch(config.url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${config.apiKey}`,
@@ -343,92 +182,55 @@ export async function createStoryNarration(input: {
     },
     body: JSON.stringify({
       model: config.model,
+      temperature: input.temperature ?? 0.4,
       messages: input.messages,
-      temperature: 0.9,
-      max_tokens: 450,
     }),
-    cache: "no-store",
   });
 
-  const json = (await response.json().catch(() => null)) as
-    | ChatCompletionResponse
-    | null;
+  const json = await response.json().catch(() => null);
 
   if (!response.ok) {
     throw new Error(
-      getProviderErrorMessage(
-        json,
-        `Provider returned HTTP ${response.status}.`
-      )
+      json?.error?.message ||
+        `Story model request failed with status ${response.status}.`
     );
   }
 
-  const narration = json?.choices?.[0]?.message?.content?.trim();
-
-  if (!narration) {
-    throw new Error("Provider returned an empty narration.");
-  }
-
   return {
-    narration,
+    text: cleanString(json?.choices?.[0]?.message?.content, 30_000),
     provider: config.provider,
     model: config.model,
   };
 }
 
-export async function createStoryNarrationTextStream(input: {
-  messages: ChatMessage[];
-}): Promise<{
-  stream: ReadableStream<Uint8Array>;
-  provider: string;
-  model: string;
-}> {
-  const config = getStoryLlmConfig();
+function parseSseContentDelta(line: string) {
+  const trimmed = line.trim();
 
-  assertStoryLlmConfig(config);
-
-  const upstream = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: input.messages,
-      temperature: 0.9,
-      max_tokens: 450,
-      stream: true,
-    }),
-    cache: "no-store",
-  });
-
-  if (!upstream.ok) {
-    const json = await upstream.json().catch(() => null);
-
-    throw new Error(
-      getProviderErrorMessage(
-        json,
-        `Provider returned HTTP ${upstream.status}.`
-      )
-    );
+  if (!trimmed.startsWith("data:")) {
+    return "";
   }
 
-  if (!upstream.body) {
-    throw new Error("Provider returned an empty stream.");
+  const payload = trimmed.slice("data:".length).trim();
+
+  if (!payload || payload === "[DONE]") {
+    return "";
   }
 
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
+  try {
+    const parsed = JSON.parse(payload) as OpenAiCompatibleStreamChunk;
 
-  const stream = new ReadableStream<Uint8Array>({
+    return parsed.choices?.[0]?.delta?.content ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function createTextStreamFromOpenAiCompatibleResponse(responseBody: ReadableStream<Uint8Array>) {
+  return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const reader = upstream.body?.getReader();
-
-      if (!reader) {
-        controller.error(new Error("Could not read provider stream."));
-        return;
-      }
+      const reader = responseBody.getReader();
+      const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
 
       let buffer = "";
 
@@ -437,26 +239,30 @@ export async function createStoryNarrationTextStream(input: {
           const { done, value } = await reader.read();
 
           if (done) {
-            const finalText = parseOpenAiStyleSseChunk(buffer);
-
-            if (finalText) {
-              controller.enqueue(encoder.encode(finalText));
-            }
-
             break;
           }
 
           buffer += decoder.decode(value, { stream: true });
 
-          const events = buffer.split("\n\n");
-          buffer = events.pop() ?? "";
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
 
-          for (const event of events) {
-            const text = parseOpenAiStyleSseChunk(event);
+          for (const line of lines) {
+            const delta = parseSseContentDelta(line);
 
-            if (text) {
-              controller.enqueue(encoder.encode(text));
+            if (delta) {
+              controller.enqueue(encoder.encode(delta));
             }
+          }
+        }
+
+        const trailing = buffer.trim();
+
+        if (trailing) {
+          const delta = parseSseContentDelta(trailing);
+
+          if (delta) {
+            controller.enqueue(encoder.encode(delta));
           }
         }
 
@@ -468,256 +274,612 @@ export async function createStoryNarrationTextStream(input: {
       }
     },
   });
+}
+
+export async function createStoryNarrationTextStream(input: {
+  messages: StoryChatMessage[];
+}): Promise<{
+  stream: ReadableStream<Uint8Array>;
+  provider: StoryLlmProvider;
+  model: string;
+}> {
+  const config = getStoryProviderConfig();
+
+  const response = await fetch(config.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: config.model,
+      temperature: 0.75,
+      stream: true,
+      messages: input.messages,
+    }),
+  });
+
+  if (!response.ok) {
+    const json = await response.json().catch(() => null);
+
+    throw new Error(
+      json?.error?.message ||
+        `Story stream request failed with status ${response.status}.`
+    );
+  }
+
+  if (!response.body) {
+    throw new Error("Story stream response did not include a body.");
+  }
 
   return {
-    stream,
+    stream: createTextStreamFromOpenAiCompatibleResponse(response.body),
     provider: config.provider,
     model: config.model,
   };
 }
 
-export async function extractStoryTurnModelOutput(input: {
-  premise: string;
-  genre: StoryGenre | "unknown";
-  playerText: string;
+function createEmptyStatePatch(): StoryStatePatch {
+  return {
+    inventoryAdd: [],
+    inventoryRemove: [],
+    playerConditionsAdd: [],
+    playerConditionsRemove: [],
+    openThreadsAdd: [],
+    openThreadsResolve: [],
+  };
+}
+
+function normalizeStoryStatePatch(value: unknown): StoryStatePatch {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return createEmptyStatePatch();
+  }
+
+  const raw = value as Partial<StoryStatePatch>;
+
+  const currentLocationName = cleanString(raw.currentLocationName, 160);
+  const playerStatusSummary = cleanString(raw.playerStatusSummary, 500);
+  const estimatedTimeAdvance = cleanString(raw.estimatedTimeAdvance, 120);
+
+  const mentionedEntities = Array.isArray(raw.mentionedEntities)
+    ? raw.mentionedEntities
+        .map((entity) => {
+          if (!entity || typeof entity !== "object" || Array.isArray(entity)) {
+            return null;
+          }
+
+          const rawEntity = entity as NonNullable<StoryStatePatch["mentionedEntities"]>[number];
+          const name = cleanString(rawEntity.name, 160);
+
+          if (!name) {
+            return null;
+          }
+
+          const description = cleanString(rawEntity.description, 500);
+          const aliases = cleanStringList(rawEntity.aliases, 20, 160);
+
+          return {
+            name,
+            type: cleanEntityType(rawEntity.type),
+            ...(description ? { description } : {}),
+            ...(aliases.length > 0 ? { aliases } : {}),
+          };
+        })
+        .filter(
+          (
+            entity
+          ): entity is NonNullable<StoryStatePatch["mentionedEntities"]>[number] =>
+            Boolean(entity)
+        )
+    : [];
+
+  const entityFactUpdates = Array.isArray(raw.entityFactUpdates)
+    ? raw.entityFactUpdates
+        .map((factUpdate) => {
+          if (
+            !factUpdate ||
+            typeof factUpdate !== "object" ||
+            Array.isArray(factUpdate)
+          ) {
+            return null;
+          }
+
+          const rawFactUpdate =
+            factUpdate as NonNullable<StoryStatePatch["entityFactUpdates"]>[number];
+
+          const entityName = cleanString(rawFactUpdate.entityName, 160);
+          const fact = cleanString(rawFactUpdate.fact, 500);
+
+          if (!entityName || !fact) {
+            return null;
+          }
+
+          const confidence = cleanConfidence(rawFactUpdate.confidence);
+
+          return {
+            entityName,
+            fact,
+            kind: cleanFactKind(rawFactUpdate.kind),
+            ...(typeof confidence === "number" ? { confidence } : {}),
+          };
+        })
+        .filter(
+          (
+            factUpdate
+          ): factUpdate is NonNullable<StoryStatePatch["entityFactUpdates"]>[number] =>
+            Boolean(factUpdate)
+        )
+    : [];
+
+  return {
+    ...(currentLocationName ? { currentLocationName } : {}),
+    ...(playerStatusSummary ? { playerStatusSummary } : {}),
+
+    inventoryAdd: cleanStringList(raw.inventoryAdd, 40, 240),
+    inventoryRemove: cleanStringList(raw.inventoryRemove, 40, 240),
+
+    playerConditionsAdd: cleanStringList(raw.playerConditionsAdd, 40, 240),
+    playerConditionsRemove: cleanStringList(raw.playerConditionsRemove, 40, 240),
+
+    ...(mentionedEntities.length > 0 ? { mentionedEntities } : {}),
+    ...(entityFactUpdates.length > 0 ? { entityFactUpdates } : {}),
+
+    openThreadsAdd: cleanStringList(raw.openThreadsAdd, 40, 360),
+    openThreadsResolve: cleanStringList(raw.openThreadsResolve, 40, 360),
+
+    ...(estimatedTimeAdvance ? { estimatedTimeAdvance } : {}),
+  };
+}
+
+export async function createStoryStatePatchFromTurn(input: {
+  systemPrompt: string;
+  userPrompt: string;
+}): Promise<{
   narration: string;
-  recentTurns: StoryRecentTurn[];
-  memoryContext?: StoryMemoryContext;
-}): Promise<StoryTurnModelOutput> {
-  const config = getStoryLlmConfig();
-
-  assertStoryLlmConfig(config);
-
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: [
-        {
-          role: "system",
-          content: buildStatePatchExtractionSystemPrompt(),
-        },
-        {
-          role: "user",
-          content: buildStatePatchExtractionUserPrompt(input),
-        },
-      ],
-      temperature: 0,
-      max_tokens: 900,
-      response_format: {
-        type: "json_object",
+  statePatch: StoryStatePatch;
+  rawText: string;
+  provider: StoryLlmProvider;
+  model: string;
+  parseError?: string;
+}> {
+  const result = await createChatCompletionText({
+    messages: [
+      {
+        role: "system",
+        content: input.systemPrompt,
       },
-    }),
-    cache: "no-store",
+      {
+        role: "user",
+        content: input.userPrompt,
+      },
+    ],
+    temperature: 0.2,
   });
 
-  const json = (await response.json().catch(() => null)) as
-    | ChatCompletionResponse
-    | null;
-
-  if (!response.ok) {
-    throw new Error(
-      getProviderErrorMessage(
-        json,
-        `Provider returned HTTP ${response.status}.`
-      )
-    );
+  if (!result.text) {
+    return {
+      narration: "",
+      statePatch: createEmptyStatePatch(),
+      rawText: "",
+      provider: result.provider,
+      model: result.model,
+      parseError: "The model returned an empty state update response.",
+    };
   }
 
-  const rawText = json?.choices?.[0]?.message?.content;
+  try {
+    const parsed = extractJsonObjectFromText(result.text);
 
-  if (!rawText) {
-    throw new Error("Provider returned an empty state patch extraction.");
+    return {
+      narration: cleanString(parsed?.narration, 30_000),
+      statePatch: normalizeStoryStatePatch(parsed?.statePatch),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+    };
+  } catch (error) {
+    return {
+      narration: "",
+      statePatch: createEmptyStatePatch(),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+      parseError:
+        error instanceof Error
+          ? error.message
+          : "Could not parse state update JSON.",
+    };
+  }
+}
+
+function normalizeChunkSummary(input: {
+  sessionId: string;
+  turnStartIndex: number;
+  turnEndIndex: number;
+  value: unknown;
+}): StoryChunkSummary {
+  const now = Date.now();
+
+  if (!input.value || typeof input.value !== "object" || Array.isArray(input.value)) {
+    return {
+      id: `chunk_${input.sessionId}_${input.turnStartIndex}_${input.turnEndIndex}`,
+      sessionId: input.sessionId,
+      turnStartIndex: input.turnStartIndex,
+      turnEndIndex: input.turnEndIndex,
+      summary: "",
+      keyEvents: [],
+      importantEntities: [],
+      unresolvedThreads: [],
+      createdAt: now,
+    };
   }
 
-  return parseStoryTurnModelOutput({
-    rawText,
-    fallbackNarration: input.narration,
-  });
+  const raw = input.value as Partial<StoryChunkSummary>;
+
+  return {
+    id:
+      cleanString(raw.id, 200) ||
+      `chunk_${input.sessionId}_${input.turnStartIndex}_${input.turnEndIndex}`,
+    sessionId: cleanString(raw.sessionId, 200) || input.sessionId,
+    turnStartIndex: cleanNumber(raw.turnStartIndex, input.turnStartIndex),
+    turnEndIndex: cleanNumber(raw.turnEndIndex, input.turnEndIndex),
+    summary: cleanString(raw.summary, 1_500),
+    keyEvents: cleanStringList(raw.keyEvents, 20, 300),
+    importantEntities: cleanStringList(raw.importantEntities, 30, 180),
+    unresolvedThreads: cleanStringList(raw.unresolvedThreads, 30, 300),
+    createdAt: cleanNumber(raw.createdAt, now),
+  };
 }
 
 export async function createStoryChunkSummary(input: {
-  premise: string;
-  genre: StoryGenre | "unknown";
+  systemPrompt: string;
+  userPrompt: string;
+  sessionId: string;
   turnStartIndex: number;
   turnEndIndex: number;
-  turns: StorySummaryTurn[];
-  openThreads: string[];
 }): Promise<{
-  summary: string;
-  keyEvents: string[];
-  importantEntities: string[];
-  unresolvedThreads: string[];
+  summary: StoryChunkSummary;
+  rawText: string;
+  provider: StoryLlmProvider;
+  model: string;
+  parseError?: string;
 }> {
-  const config = getStoryLlmConfig();
-
-  assertStoryLlmConfig(config);
-
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: [
-        {
-          role: "system",
-          content: buildChunkSummarySystemPrompt(),
-        },
-        {
-          role: "user",
-          content: buildChunkSummaryUserPrompt(input),
-        },
-      ],
-      temperature: 0,
-      max_tokens: 700,
-      response_format: {
-        type: "json_object",
+  const result = await createChatCompletionText({
+    messages: [
+      {
+        role: "system",
+        content: input.systemPrompt,
       },
-    }),
-    cache: "no-store",
+      {
+        role: "user",
+        content: input.userPrompt,
+      },
+    ],
+    temperature: 0.2,
   });
 
-  const json = (await response.json().catch(() => null)) as
-    | ChatCompletionResponse
-    | null;
-
-  if (!response.ok) {
-    throw new Error(
-      getProviderErrorMessage(
-        json,
-        `Provider returned HTTP ${response.status}.`
-      )
-    );
+  if (!result.text) {
+    return {
+      summary: normalizeChunkSummary({
+        sessionId: input.sessionId,
+        turnStartIndex: input.turnStartIndex,
+        turnEndIndex: input.turnEndIndex,
+        value: null,
+      }),
+      rawText: "",
+      provider: result.provider,
+      model: result.model,
+      parseError: "The model returned an empty chunk summary response.",
+    };
   }
 
-  const rawText = json?.choices?.[0]?.message?.content;
+  try {
+    const parsed = extractJsonObjectFromText(result.text);
 
-  if (!rawText) {
-    throw new Error("Provider returned an empty chunk summary.");
+    return {
+      summary: normalizeChunkSummary({
+        sessionId: input.sessionId,
+        turnStartIndex: input.turnStartIndex,
+        turnEndIndex: input.turnEndIndex,
+        value: parsed,
+      }),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+    };
+  } catch (error) {
+    return {
+      summary: normalizeChunkSummary({
+        sessionId: input.sessionId,
+        turnStartIndex: input.turnStartIndex,
+        turnEndIndex: input.turnEndIndex,
+        value: null,
+      }),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+      parseError:
+        error instanceof Error
+          ? error.message
+          : "Could not parse chunk summary JSON.",
+    };
+  }
+}
+
+function normalizeCampaignSummary(input: {
+  sessionId: string;
+  previousSummary?: StoryCampaignSummary | null;
+  value: unknown;
+}): StoryCampaignSummary {
+  const now = Date.now();
+
+  if (!input.value || typeof input.value !== "object" || Array.isArray(input.value)) {
+    return {
+      sessionId: input.sessionId,
+      summary: input.previousSummary?.summary ?? "",
+      majorEvents: input.previousSummary?.majorEvents ?? [],
+      unresolvedThreads: input.previousSummary?.unresolvedThreads ?? [],
+      lastCoveredTurnIndex: input.previousSummary?.lastCoveredTurnIndex ?? 0,
+      createdAt: input.previousSummary?.createdAt ?? now,
+      updatedAt: now,
+    };
   }
 
-  const parsed = parseJsonObjectFromText(rawText);
-
-  if (!isRecord(parsed)) {
-    throw new Error("Parsed chunk summary was not an object.");
-  }
-
-  const summary = cleanString(parsed.summary, 1_200);
-
-  if (!summary) {
-    throw new Error("Chunk summary did not include a summary string.");
-  }
+  const raw = input.value as Partial<StoryCampaignSummary>;
 
   return {
-    summary,
-    keyEvents: cleanRequiredStringList(parsed.keyEvents, 12, 300),
-    importantEntities: cleanRequiredStringList(
-      parsed.importantEntities,
-      16,
-      180
+    sessionId: cleanString(raw.sessionId, 200) || input.sessionId,
+    summary: cleanString(raw.summary, 2_000),
+    majorEvents: cleanStringList(raw.majorEvents, 40, 300),
+    unresolvedThreads: cleanStringList(raw.unresolvedThreads, 40, 300),
+    lastCoveredTurnIndex: cleanNumber(
+      raw.lastCoveredTurnIndex,
+      input.previousSummary?.lastCoveredTurnIndex ?? 0
     ),
-    unresolvedThreads: cleanRequiredStringList(
-      parsed.unresolvedThreads,
-      12,
-      300
-    ),
+    createdAt: cleanNumber(raw.createdAt, input.previousSummary?.createdAt ?? now),
+    updatedAt: cleanNumber(raw.updatedAt, now),
   };
 }
 
 export async function createStoryCampaignSummary(input: {
-  premise: string;
-  genre: StoryGenre | "unknown";
+  systemPrompt: string;
+  userPrompt: string;
+  sessionId: string;
   previousSummary?: StoryCampaignSummary | null;
-  chunkSummary: StoryChunkSummary;
 }): Promise<{
-  summary: string;
-  majorEvents: string[];
-  unresolvedThreads: string[];
-  lastCoveredTurnIndex: number;
+  campaignSummary: StoryCampaignSummary;
+  rawText: string;
+  provider: StoryLlmProvider;
+  model: string;
+  parseError?: string;
 }> {
-  const config = getStoryLlmConfig();
-
-  assertStoryLlmConfig(config);
-
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: [
-        {
-          role: "system",
-          content: buildCampaignSummarySystemPrompt(),
-        },
-        {
-          role: "user",
-          content: buildCampaignSummaryUserPrompt(input),
-        },
-      ],
-      temperature: 0,
-      max_tokens: 900,
-      response_format: {
-        type: "json_object",
+  const result = await createChatCompletionText({
+    messages: [
+      {
+        role: "system",
+        content: input.systemPrompt,
       },
-    }),
-    cache: "no-store",
+      {
+        role: "user",
+        content: input.userPrompt,
+      },
+    ],
+    temperature: 0.2,
   });
 
-  const json = (await response.json().catch(() => null)) as
-    | ChatCompletionResponse
-    | null;
-
-  if (!response.ok) {
-    throw new Error(
-      getProviderErrorMessage(
-        json,
-        `Provider returned HTTP ${response.status}.`
-      )
-    );
+  if (!result.text) {
+    return {
+      campaignSummary: normalizeCampaignSummary({
+        sessionId: input.sessionId,
+        previousSummary: input.previousSummary,
+        value: null,
+      }),
+      rawText: "",
+      provider: result.provider,
+      model: result.model,
+      parseError: "The model returned an empty campaign summary response.",
+    };
   }
 
-  const rawText = json?.choices?.[0]?.message?.content;
+  try {
+    const parsed = extractJsonObjectFromText(result.text);
 
-  if (!rawText) {
-    throw new Error("Provider returned an empty campaign summary.");
+    return {
+      campaignSummary: normalizeCampaignSummary({
+        sessionId: input.sessionId,
+        previousSummary: input.previousSummary,
+        value: parsed,
+      }),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+    };
+  } catch (error) {
+    return {
+      campaignSummary: normalizeCampaignSummary({
+        sessionId: input.sessionId,
+        previousSummary: input.previousSummary,
+        value: null,
+      }),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+      parseError:
+        error instanceof Error
+          ? error.message
+          : "Could not parse campaign summary JSON.",
+    };
+  }
+}
+
+function createEmptyMemoryUpdate(): StoryMemoryUpdate {
+  return {
+    inventoryAdd: [],
+    inventoryRemove: [],
+    playerConditionsAdd: [],
+    playerConditionsRemove: [],
+    mentionedEntities: [],
+    entityFactUpdates: [],
+    openThreadsAdd: [],
+    openThreadsResolve: [],
+  };
+}
+
+function normalizeStoryMemoryUpdate(value: unknown): StoryMemoryUpdate {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return createEmptyMemoryUpdate();
   }
 
-  const parsed = parseJsonObjectFromText(rawText);
+  const raw = value as Partial<StoryMemoryUpdate>;
 
-  if (!isRecord(parsed)) {
-    throw new Error("Parsed campaign summary was not an object.");
-  }
+  const currentLocationName = cleanString(raw.currentLocationName, 160);
+  const playerStatusSummary = cleanString(raw.playerStatusSummary, 500);
 
-  const summary = cleanString(parsed.summary, 1_800);
+  const mentionedEntities = Array.isArray(raw.mentionedEntities)
+    ? raw.mentionedEntities
+        .map((entity) => {
+          if (!entity || typeof entity !== "object" || Array.isArray(entity)) {
+            return null;
+          }
 
-  if (!summary) {
-    throw new Error("Campaign summary did not include a summary string.");
-  }
+          const rawEntity =
+            entity as Partial<StoryMemoryUpdate["mentionedEntities"][number]>;
 
-  const lastCoveredTurnIndex =
-    typeof parsed.lastCoveredTurnIndex === "number" &&
-    Number.isFinite(parsed.lastCoveredTurnIndex)
-      ? parsed.lastCoveredTurnIndex
-      : input.chunkSummary.turnEndIndex;
+          const name = cleanString(rawEntity.name, 160);
+
+          if (!name) {
+            return null;
+          }
+
+          const description = cleanString(rawEntity.description, 500);
+          const aliases = cleanStringList(rawEntity.aliases, 20, 160);
+
+          return {
+            name,
+            type: cleanEntityType(rawEntity.type),
+            ...(description ? { description } : {}),
+            ...(aliases.length > 0 ? { aliases } : {}),
+          };
+        })
+        .filter(
+          (
+            entity
+          ): entity is StoryMemoryUpdate["mentionedEntities"][number] =>
+            Boolean(entity)
+        )
+    : [];
+
+  const entityFactUpdates = Array.isArray(raw.entityFactUpdates)
+    ? raw.entityFactUpdates
+        .map((factUpdate) => {
+          if (
+            !factUpdate ||
+            typeof factUpdate !== "object" ||
+            Array.isArray(factUpdate)
+          ) {
+            return null;
+          }
+
+          const rawFactUpdate =
+            factUpdate as Partial<
+              StoryMemoryUpdate["entityFactUpdates"][number]
+            >;
+
+          const entityName = cleanString(rawFactUpdate.entityName, 160);
+          const fact = cleanString(rawFactUpdate.fact, 500);
+
+          if (!entityName || !fact) {
+            return null;
+          }
+
+          const confidence = cleanConfidence(rawFactUpdate.confidence);
+
+          return {
+            entityName,
+            fact,
+            kind: cleanFactKind(rawFactUpdate.kind),
+            ...(typeof confidence === "number" ? { confidence } : {}),
+          };
+        })
+        .filter(
+          (
+            factUpdate
+          ): factUpdate is StoryMemoryUpdate["entityFactUpdates"][number] =>
+            Boolean(factUpdate)
+        )
+    : [];
 
   return {
-    summary,
-    majorEvents: cleanRequiredStringList(parsed.majorEvents, 20, 300),
-    unresolvedThreads: cleanRequiredStringList(
-      parsed.unresolvedThreads,
-      20,
-      300
-    ),
-    lastCoveredTurnIndex,
+    ...(currentLocationName ? { currentLocationName } : {}),
+    ...(playerStatusSummary ? { playerStatusSummary } : {}),
+
+    inventoryAdd: cleanStringList(raw.inventoryAdd, 40, 240),
+    inventoryRemove: cleanStringList(raw.inventoryRemove, 40, 240),
+
+    playerConditionsAdd: cleanStringList(raw.playerConditionsAdd, 40, 240),
+    playerConditionsRemove: cleanStringList(raw.playerConditionsRemove, 40, 240),
+
+    mentionedEntities,
+    entityFactUpdates,
+
+    openThreadsAdd: cleanStringList(raw.openThreadsAdd, 40, 360),
+    openThreadsResolve: cleanStringList(raw.openThreadsResolve, 40, 360),
   };
+}
+
+export async function createStoryMemoryUpdateFromChunk(input: {
+  systemPrompt: string;
+  userPrompt: string;
+}): Promise<{
+  memoryUpdate: StoryMemoryUpdate;
+  rawText: string;
+  provider: StoryLlmProvider;
+  model: string;
+  parseError?: string;
+}> {
+  const result = await createChatCompletionText({
+    messages: [
+      {
+        role: "system",
+        content: input.systemPrompt,
+      },
+      {
+        role: "user",
+        content: input.userPrompt,
+      },
+    ],
+    temperature: 0.2,
+  });
+
+  if (!result.text) {
+    return {
+      memoryUpdate: createEmptyMemoryUpdate(),
+      rawText: "",
+      provider: result.provider,
+      model: result.model,
+      parseError: "The model returned an empty memory update response.",
+    };
+  }
+
+  try {
+    const parsed = extractJsonObjectFromText(result.text);
+
+    return {
+      memoryUpdate: normalizeStoryMemoryUpdate(parsed),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+    };
+  } catch (error) {
+    return {
+      memoryUpdate: createEmptyMemoryUpdate(),
+      rawText: result.text,
+      provider: result.provider,
+      model: result.model,
+      parseError:
+        error instanceof Error
+          ? error.message
+          : "Could not parse memory update JSON.",
+    };
+  }
 }
