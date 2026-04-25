@@ -1,0 +1,1187 @@
+"use client";
+
+import type {
+  PlayerStatus,
+  StoryGenre,
+  StoryMemoryContext,
+  StoryPromptMemoryEntity,
+  StoryRecentTurn,
+  StorySession,
+  StoryStatePatch,
+  StoryStatePatchEntityMention,
+  StoryWorldState,
+  WorldEntity,
+  WorldEntityRelationship,
+  WorldEntityType,
+  WorldFact,
+  WorldFactKind,
+} from "@/lib/story/types";
+
+const STORY_SESSIONS_KEY = "ai-dungeon-prototype:story-sessions";
+const WORLD_ENTITIES_KEY = "ai-dungeon-prototype:world-entities";
+
+const VALID_GENRES = new Set<StoryGenre>([
+  "fantasy",
+  "sci-fi",
+  "horror",
+  "mystery",
+  "post-apocalyptic",
+  "custom",
+]);
+
+const VALID_ENTITY_TYPES = new Set<WorldEntityType>([
+  "person",
+  "place",
+  "object",
+  "faction",
+  "quest",
+  "event",
+]);
+
+const VALID_FACT_KINDS = new Set<WorldFactKind>([
+  "observed",
+  "claim",
+  "rumor",
+  "player-belief",
+  "secret",
+]);
+
+function createId(prefix: string) {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function normalizeTitle(value: string) {
+  const trimmed = value.trim().replace(/\s+/g, " ");
+
+  if (!trimmed) {
+    return "Untitled story";
+  }
+
+  return trimmed.length > 72 ? `${trimmed.slice(0, 69)}...` : trimmed;
+}
+
+function cleanString(value: unknown, maxLength = 500) {
+  if (typeof value !== "string") {
+    return "";
+  }
+
+  return value.trim().replace(/\s+/g, " ").slice(0, maxLength);
+}
+
+function cleanStringList(value: unknown, maxItems = 40, maxLength = 240) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .map((item) => cleanString(item, maxLength))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function normalizeKey(value: string) {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function addUniqueStrings(current: string[], additions: unknown) {
+  const next = [...current];
+  const seen = new Set(next.map(normalizeKey));
+
+  for (const item of cleanStringList(additions)) {
+    const key = normalizeKey(item);
+
+    if (!key || seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    next.push(item);
+  }
+
+  return next;
+}
+
+function removeStrings(current: string[], removals: unknown) {
+  const removalKeys = new Set(cleanStringList(removals).map(normalizeKey));
+
+  if (removalKeys.size === 0) {
+    return current;
+  }
+
+  return current.filter((item) => !removalKeys.has(normalizeKey(item)));
+}
+
+function normalizeGenre(value: unknown): StoryGenre {
+  if (typeof value === "string" && VALID_GENRES.has(value as StoryGenre)) {
+    return value as StoryGenre;
+  }
+
+  return "fantasy";
+}
+
+function normalizeEntityType(value: unknown): WorldEntityType {
+  if (
+    typeof value === "string" &&
+    VALID_ENTITY_TYPES.has(value as WorldEntityType)
+  ) {
+    return value as WorldEntityType;
+  }
+
+  return "event";
+}
+
+function normalizeFactKind(value: unknown): WorldFactKind {
+  if (typeof value === "string" && VALID_FACT_KINDS.has(value as WorldFactKind)) {
+    return value as WorldFactKind;
+  }
+
+  return "observed";
+}
+
+function normalizeNumber(value: unknown, fallback: number) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
+  return fallback;
+}
+
+function normalizeConfidence(value: unknown, fallback = 0.8) {
+  const raw = normalizeNumber(value, fallback);
+
+  return Math.max(0, Math.min(1, raw));
+}
+
+function getEntityKeys(entity: Pick<WorldEntity, "name" | "aliases">) {
+  return new Set(
+    [entity.name, ...entity.aliases].map(normalizeKey).filter(Boolean)
+  );
+}
+
+function hasOverlappingEntityKey(a: WorldEntity, b: WorldEntity) {
+  const aKeys = getEntityKeys(a);
+  const bKeys = getEntityKeys(b);
+
+  for (const key of aKeys) {
+    if (bKeys.has(key)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function shouldMergeEntities(a: WorldEntity, b: WorldEntity) {
+  if (a.sessionId !== b.sessionId) {
+    return false;
+  }
+
+  if (!hasOverlappingEntityKey(a, b)) {
+    return false;
+  }
+
+  if (normalizeKey(a.name) === normalizeKey(b.name)) {
+    return true;
+  }
+
+  return a.type === b.type;
+}
+
+function normalizePlayerStatus(value: unknown): PlayerStatus {
+  if (!isRecord(value)) {
+    return {
+      summary: "Ready to begin.",
+      inventory: [],
+      conditions: [],
+    };
+  }
+
+  return {
+    summary: cleanString(value.summary, 420) || "Ready to begin.",
+    inventory: cleanStringList(value.inventory),
+    conditions: cleanStringList(value.conditions),
+  };
+}
+
+function normalizeWorldState(value: unknown): StoryWorldState {
+  if (!isRecord(value)) {
+    return {
+      entityIds: [],
+      openThreadIds: [],
+    };
+  }
+
+  return {
+    entityIds: cleanStringList(value.entityIds, 500, 240),
+    openThreadIds: cleanStringList(value.openThreadIds, 500, 240),
+  };
+}
+
+function normalizeStorySession(value: unknown): StorySession | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = cleanString(value.id, 200);
+  const title = cleanString(value.title, 120);
+  const premise = cleanString(value.premise, 1_500);
+
+  if (!id || !title || !premise) {
+    return null;
+  }
+
+  const createdAt = normalizeNumber(value.createdAt, Date.now());
+  const updatedAt = normalizeNumber(value.updatedAt, createdAt);
+
+  const currentLocationName = cleanString(value.currentLocationName, 160);
+  const currentLocationId = cleanString(value.currentLocationId, 200);
+
+  return {
+    id,
+    title,
+    premise,
+    genre: normalizeGenre(value.genre),
+    createdAt,
+    updatedAt,
+
+    ...(currentLocationId ? { currentLocationId } : {}),
+    ...(currentLocationName ? { currentLocationName } : {}),
+
+    playerStatus: normalizePlayerStatus(value.playerStatus),
+    openThreads: cleanStringList(value.openThreads, 40, 360),
+    world: normalizeWorldState(value.world),
+  };
+}
+
+function normalizeWorldFact(value: unknown): WorldFact | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = cleanString(value.id, 200);
+  const text = cleanString(value.text, 500);
+
+  if (!id || !text) {
+    return null;
+  }
+
+  const now = Date.now();
+
+  return {
+    id,
+    text,
+    kind: normalizeFactKind(value.kind),
+    confidence: normalizeConfidence(value.confidence),
+    sourceTurnIds: cleanStringList(value.sourceTurnIds, 50, 240),
+    createdAt: normalizeNumber(value.createdAt, now),
+    updatedAt: normalizeNumber(value.updatedAt, now),
+  };
+}
+
+function normalizeRelationship(value: unknown): WorldEntityRelationship | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const entityId = cleanString(value.entityId, 200);
+  const relation = cleanString(value.relation, 240);
+
+  if (!entityId || !relation) {
+    return null;
+  }
+
+  return {
+    entityId,
+    relation,
+    confidence: normalizeConfidence(value.confidence),
+  };
+}
+
+function normalizeWorldEntity(value: unknown): WorldEntity | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = cleanString(value.id, 200);
+  const sessionId = cleanString(value.sessionId, 200);
+  const name = cleanString(value.name, 160);
+
+  if (!id || !sessionId || !name) {
+    return null;
+  }
+
+  const now = Date.now();
+
+  const facts = Array.isArray(value.facts)
+    ? value.facts
+        .map(normalizeWorldFact)
+        .filter((fact): fact is WorldFact => Boolean(fact))
+    : [];
+
+  const relationships = Array.isArray(value.relationships)
+    ? value.relationships
+        .map(normalizeRelationship)
+        .filter(
+          (relationship): relationship is WorldEntityRelationship =>
+            Boolean(relationship)
+        )
+    : [];
+
+  const lastKnownLocationId = cleanString(value.lastKnownLocationId, 200);
+
+  return {
+    id,
+    sessionId,
+    type: normalizeEntityType(value.type),
+    name,
+    aliases: cleanStringList(value.aliases, 30, 160),
+    shortDescription: cleanString(value.shortDescription, 500),
+    facts,
+    relationships,
+    ...(typeof value.lastSeenTurnIndex === "number"
+      ? { lastSeenTurnIndex: value.lastSeenTurnIndex }
+      : {}),
+    ...(lastKnownLocationId ? { lastKnownLocationId } : {}),
+    openThreads: cleanStringList(value.openThreads, 30, 360),
+    createdAt: normalizeNumber(value.createdAt, now),
+    updatedAt: normalizeNumber(value.updatedAt, now),
+  };
+}
+
+function saveStorySessions(sessions: StorySession[]) {
+  window.localStorage.setItem(STORY_SESSIONS_KEY, JSON.stringify(sessions));
+}
+
+function getStoredWorldEntities(): WorldEntity[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(WORLD_ENTITIES_KEY);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed
+      .map(normalizeWorldEntity)
+      .filter((entity): entity is WorldEntity => Boolean(entity));
+  } catch {
+    return [];
+  }
+}
+
+function saveWorldEntities(entities: WorldEntity[]) {
+  window.localStorage.setItem(WORLD_ENTITIES_KEY, JSON.stringify(entities));
+}
+
+function createWorldFact(input: {
+  text: string;
+  kind?: WorldFactKind;
+  confidence?: number;
+  sourceTurnId: string;
+}): WorldFact {
+  const now = Date.now();
+
+  return {
+    id: createId("fact"),
+    text: input.text,
+    kind: input.kind ?? "observed",
+    confidence: normalizeConfidence(input.confidence),
+    sourceTurnIds: [input.sourceTurnId],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function addOrUpdateFact(input: {
+  entity: WorldEntity;
+  text: string;
+  kind: WorldFactKind;
+  confidence?: number;
+  sourceTurnId: string;
+}) {
+  const text = cleanString(input.text, 500);
+
+  if (!text) {
+    return input.entity;
+  }
+
+  const key = normalizeKey(text);
+  const now = Date.now();
+
+  const existingFactIndex = input.entity.facts.findIndex((fact) => {
+    return normalizeKey(fact.text) === key && fact.kind === input.kind;
+  });
+
+  if (existingFactIndex >= 0) {
+    const facts = [...input.entity.facts];
+    const existing = facts[existingFactIndex];
+
+    facts[existingFactIndex] = {
+      ...existing,
+      confidence: Math.max(
+        existing.confidence,
+        normalizeConfidence(input.confidence, existing.confidence)
+      ),
+      sourceTurnIds: addUniqueStrings(existing.sourceTurnIds, [
+        input.sourceTurnId,
+      ]),
+      updatedAt: now,
+    };
+
+    return {
+      ...input.entity,
+      facts,
+      updatedAt: now,
+    };
+  }
+
+  return {
+    ...input.entity,
+    facts: [
+      ...input.entity.facts,
+      createWorldFact({
+        text,
+        kind: input.kind,
+        confidence: input.confidence,
+        sourceTurnId: input.sourceTurnId,
+      }),
+    ],
+    updatedAt: now,
+  };
+}
+
+function mergeFacts(primaryFacts: WorldFact[], duplicateFacts: WorldFact[]) {
+  let merged = [...primaryFacts];
+
+  for (const duplicateFact of duplicateFacts) {
+    const existingIndex = merged.findIndex((fact) => {
+      return (
+        normalizeKey(fact.text) === normalizeKey(duplicateFact.text) &&
+        fact.kind === duplicateFact.kind
+      );
+    });
+
+    if (existingIndex >= 0) {
+      const existing = merged[existingIndex];
+
+      merged[existingIndex] = {
+        ...existing,
+        confidence: Math.max(existing.confidence, duplicateFact.confidence),
+        sourceTurnIds: addUniqueStrings(
+          existing.sourceTurnIds,
+          duplicateFact.sourceTurnIds
+        ),
+        updatedAt: Math.max(existing.updatedAt, duplicateFact.updatedAt),
+      };
+
+      continue;
+    }
+
+    merged = [...merged, duplicateFact];
+  }
+
+  return merged;
+}
+
+function mergeRelationships(
+  primaryRelationships: WorldEntityRelationship[],
+  duplicateRelationships: WorldEntityRelationship[]
+) {
+  let merged = [...primaryRelationships];
+
+  for (const duplicateRelationship of duplicateRelationships) {
+    const existingIndex = merged.findIndex((relationship) => {
+      return (
+        relationship.entityId === duplicateRelationship.entityId &&
+        normalizeKey(relationship.relation) ===
+          normalizeKey(duplicateRelationship.relation)
+      );
+    });
+
+    if (existingIndex >= 0) {
+      const existing = merged[existingIndex];
+
+      merged[existingIndex] = {
+        ...existing,
+        confidence: Math.max(
+          existing.confidence,
+          duplicateRelationship.confidence
+        ),
+      };
+
+      continue;
+    }
+
+    merged = [...merged, duplicateRelationship];
+  }
+
+  return merged;
+}
+
+function mergeWorldEntities(primary: WorldEntity, duplicate: WorldEntity) {
+  const aliasCandidates = [
+    primary.name,
+    ...primary.aliases,
+    duplicate.name,
+    ...duplicate.aliases,
+  ].filter((alias) => normalizeKey(alias) !== normalizeKey(primary.name));
+
+  const lastSeenTurnIndex =
+    typeof primary.lastSeenTurnIndex === "number" &&
+    typeof duplicate.lastSeenTurnIndex === "number"
+      ? Math.max(primary.lastSeenTurnIndex, duplicate.lastSeenTurnIndex)
+      : primary.lastSeenTurnIndex ?? duplicate.lastSeenTurnIndex;
+
+  return {
+    ...primary,
+    aliases: addUniqueStrings([], aliasCandidates),
+    shortDescription: primary.shortDescription || duplicate.shortDescription,
+    facts: mergeFacts(primary.facts, duplicate.facts),
+    relationships: mergeRelationships(
+      primary.relationships,
+      duplicate.relationships
+    ),
+    ...(typeof lastSeenTurnIndex === "number" ? { lastSeenTurnIndex } : {}),
+    ...(primary.lastKnownLocationId || duplicate.lastKnownLocationId
+      ? {
+          lastKnownLocationId:
+            primary.lastKnownLocationId ?? duplicate.lastKnownLocationId,
+        }
+      : {}),
+    openThreads: addUniqueStrings(primary.openThreads, duplicate.openThreads),
+    updatedAt: Math.max(primary.updatedAt, duplicate.updatedAt, Date.now()),
+  };
+}
+
+function mergeDuplicateEntitiesForSession(input: {
+  entities: WorldEntity[];
+  sessionId: string;
+}) {
+  const nonSessionEntities = input.entities.filter(
+    (entity) => entity.sessionId !== input.sessionId
+  );
+
+  const sessionEntities = input.entities
+    .filter((entity) => entity.sessionId === input.sessionId)
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  const mergedSessionEntities: WorldEntity[] = [];
+
+  for (const entity of sessionEntities) {
+    const existingIndex = mergedSessionEntities.findIndex((candidate) =>
+      shouldMergeEntities(candidate, entity)
+    );
+
+    if (existingIndex < 0) {
+      mergedSessionEntities.push(entity);
+      continue;
+    }
+
+    mergedSessionEntities[existingIndex] = mergeWorldEntities(
+      mergedSessionEntities[existingIndex],
+      entity
+    );
+  }
+
+  return [...nonSessionEntities, ...mergedSessionEntities];
+}
+
+function findEntityIndexByNameOrAlias(input: {
+  entities: WorldEntity[];
+  sessionId: string;
+  name: string;
+  aliases?: string[];
+}) {
+  const keys = new Set(
+    [input.name, ...(input.aliases ?? [])]
+      .map(normalizeKey)
+      .filter(Boolean)
+  );
+
+  return input.entities.findIndex((entity) => {
+    if (entity.sessionId !== input.sessionId) {
+      return false;
+    }
+
+    if (keys.has(normalizeKey(entity.name))) {
+      return true;
+    }
+
+    return entity.aliases.some((alias) => keys.has(normalizeKey(alias)));
+  });
+}
+
+function syncSessionEntities(input: {
+  sessionId: string;
+  entities: WorldEntity[];
+}): StorySession | null {
+  const sessions = getStorySessions();
+  const sessionIndex = sessions.findIndex(
+    (session) => session.id === input.sessionId
+  );
+
+  if (sessionIndex < 0) {
+    return null;
+  }
+
+  const session = sessions[sessionIndex];
+  const sessionEntities = input.entities.filter(
+    (entity) => entity.sessionId === input.sessionId
+  );
+
+  const currentLocationName = session.currentLocationName
+    ? normalizeKey(session.currentLocationName)
+    : "";
+
+  const currentLocationEntity = currentLocationName
+    ? sessionEntities.find((entity) => {
+        return (
+          entity.type === "place" &&
+          getEntityKeys(entity).has(currentLocationName)
+        );
+      })
+    : null;
+
+  const updatedSession: StorySession = {
+    ...session,
+    updatedAt: Date.now(),
+    ...(currentLocationEntity
+      ? { currentLocationId: currentLocationEntity.id }
+      : {}),
+    world: {
+      ...normalizeWorldState(session.world),
+      entityIds: sessionEntities.map((entity) => entity.id),
+    },
+  };
+
+  const nextSessions = [...sessions];
+  nextSessions[sessionIndex] = updatedSession;
+
+  saveStorySessions(nextSessions);
+
+  return updatedSession;
+}
+
+function buildEntityMentionsFromPatch(
+  patch: StoryStatePatch
+): StoryStatePatchEntityMention[] {
+  const mentions = [...(patch.mentionedEntities ?? [])];
+
+  const currentLocationName = cleanString(patch.currentLocationName, 160);
+
+  if (currentLocationName) {
+    const alreadyMentioned = mentions.some(
+      (mention) =>
+        normalizeKey(mention.name) === normalizeKey(currentLocationName)
+    );
+
+    if (!alreadyMentioned) {
+      mentions.unshift({
+        name: currentLocationName,
+        type: "place",
+        description: "Current location.",
+      });
+    }
+  }
+
+  return mentions;
+}
+
+function entityMatchesText(entity: WorldEntity, text: string) {
+  const normalizedText = normalizeKey(text);
+
+  if (!normalizedText) {
+    return false;
+  }
+
+  const keys = [entity.name, ...entity.aliases]
+    .map(normalizeKey)
+    .filter((key) => key.length >= 3);
+
+  return keys.some((key) => normalizedText.includes(key));
+}
+
+function entityMatchesAnyText(entity: WorldEntity, texts: string[]) {
+  return texts.some((text) => entityMatchesText(entity, text));
+}
+
+function entityMatchesOpenThread(entity: WorldEntity, openThreads: string[]) {
+  return openThreads.some((thread) => {
+    if (entityMatchesText(entity, thread)) {
+      return true;
+    }
+
+    const normalizedThread = normalizeKey(thread);
+
+    return entity.facts.some((fact) => {
+      const normalizedFact = normalizeKey(fact.text);
+
+      return (
+        normalizedFact.includes(normalizedThread) ||
+        normalizedThread.includes(normalizedFact)
+      );
+    });
+  });
+}
+
+function toPromptMemoryEntity(entity: WorldEntity): StoryPromptMemoryEntity {
+  return {
+    id: entity.id,
+    type: entity.type,
+    name: entity.name,
+    aliases: entity.aliases,
+    shortDescription: entity.shortDescription,
+    facts: entity.facts.slice(-5).map((fact) => ({
+      text: fact.text,
+      kind: fact.kind,
+      confidence: fact.confidence,
+    })),
+    ...(typeof entity.lastSeenTurnIndex === "number"
+      ? { lastSeenTurnIndex: entity.lastSeenTurnIndex }
+      : {}),
+    openThreads: entity.openThreads,
+  };
+}
+
+function findCurrentLocationEntity(input: {
+  session: StorySession;
+  entities: WorldEntity[];
+}) {
+  if (input.session.currentLocationId) {
+    const byId = input.entities.find(
+      (entity) => entity.id === input.session.currentLocationId
+    );
+
+    if (byId) {
+      return byId;
+    }
+  }
+
+  if (input.session.currentLocationName) {
+    const locationName = normalizeKey(input.session.currentLocationName);
+
+    return (
+      input.entities.find((entity) => {
+        return entity.type === "place" && getEntityKeys(entity).has(locationName);
+      }) ?? null
+    );
+  }
+
+  return null;
+}
+
+export function getStorySessions(): StorySession[] {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(STORY_SESSIONS_KEY);
+
+    if (!raw) {
+      return [];
+    }
+
+    const parsed = JSON.parse(raw);
+
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+
+    return parsed
+      .map(normalizeStorySession)
+      .filter((session): session is StorySession => Boolean(session));
+  } catch {
+    return [];
+  }
+}
+
+export function createStorySession(input: {
+  premise: string;
+  genre: StoryGenre;
+}): StorySession {
+  const now = Date.now();
+
+  const session: StorySession = {
+    id: createId("story"),
+    title: normalizeTitle(input.premise),
+    premise: input.premise.trim(),
+    genre: input.genre,
+    createdAt: now,
+    updatedAt: now,
+
+    playerStatus: {
+      summary: "Ready to begin.",
+      inventory: [],
+      conditions: [],
+    },
+    openThreads: [],
+    world: {
+      entityIds: [],
+      openThreadIds: [],
+    },
+  };
+
+  const existing = getStorySessions();
+
+  saveStorySessions([session, ...existing]);
+
+  return session;
+}
+
+export function getStorySession(sessionId: string) {
+  return getStorySessions().find((session) => session.id === sessionId) ?? null;
+}
+
+export function getWorldEntities(sessionId: string) {
+  return getStoredWorldEntities()
+    .filter((entity) => entity.sessionId === sessionId)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function applyStatePatchToStorySession(input: {
+  sessionId: string;
+  statePatch: StoryStatePatch;
+}): StorySession | null {
+  const sessions = getStorySessions();
+  const sessionIndex = sessions.findIndex(
+    (session) => session.id === input.sessionId
+  );
+
+  if (sessionIndex < 0) {
+    return null;
+  }
+
+  const session = sessions[sessionIndex];
+  const patch = input.statePatch;
+
+  const inventoryAfterRemoval = removeStrings(
+    session.playerStatus.inventory,
+    patch.inventoryRemove
+  );
+
+  const inventory = addUniqueStrings(inventoryAfterRemoval, patch.inventoryAdd);
+
+  const conditionsAfterRemoval = removeStrings(
+    session.playerStatus.conditions,
+    patch.playerConditionsRemove
+  );
+
+  const conditions = addUniqueStrings(
+    conditionsAfterRemoval,
+    patch.playerConditionsAdd
+  );
+
+  const openThreadsAfterResolve = removeStrings(
+    session.openThreads,
+    patch.openThreadsResolve
+  );
+
+  const openThreads = addUniqueStrings(
+    openThreadsAfterResolve,
+    patch.openThreadsAdd
+  );
+
+  const playerStatusSummary = cleanString(patch.playerStatusSummary, 420);
+  const currentLocationName = cleanString(patch.currentLocationName, 160);
+
+  const updatedSession: StorySession = {
+    ...session,
+    updatedAt: Date.now(),
+
+    ...(currentLocationName ? { currentLocationName } : {}),
+
+    playerStatus: {
+      summary: playerStatusSummary || session.playerStatus.summary,
+      inventory,
+      conditions,
+    },
+
+    openThreads,
+  };
+
+  const nextSessions = [...sessions];
+  nextSessions[sessionIndex] = updatedSession;
+
+  saveStorySessions(nextSessions);
+
+  return updatedSession;
+}
+
+export function applyEntityMemoryFromStatePatch(input: {
+  sessionId: string;
+  statePatch: StoryStatePatch;
+  turnId: string;
+  turnIndex: number;
+}): {
+  session: StorySession | null;
+  entities: WorldEntity[];
+} {
+  let allEntities = getStoredWorldEntities();
+  const now = Date.now();
+
+  const mentions = buildEntityMentionsFromPatch(input.statePatch);
+
+  for (const mention of mentions) {
+    const name = cleanString(mention.name, 160);
+
+    if (!name) {
+      continue;
+    }
+
+    const aliases = cleanStringList(mention.aliases, 20, 160);
+    const shortDescription = cleanString(mention.description, 500);
+    const entityType = normalizeEntityType(mention.type);
+
+    const existingIndex = findEntityIndexByNameOrAlias({
+      entities: allEntities,
+      sessionId: input.sessionId,
+      name,
+      aliases,
+    });
+
+    if (existingIndex >= 0) {
+      const existing = allEntities[existingIndex];
+
+      const aliasCandidates = [name, ...aliases].filter(
+        (alias) => normalizeKey(alias) !== normalizeKey(existing.name)
+      );
+
+      let updated: WorldEntity = {
+        ...existing,
+        aliases: addUniqueStrings(existing.aliases, aliasCandidates),
+        shortDescription: existing.shortDescription || shortDescription,
+        lastSeenTurnIndex: input.turnIndex,
+        updatedAt: now,
+      };
+
+      if (shortDescription) {
+        updated = addOrUpdateFact({
+          entity: updated,
+          text: shortDescription,
+          kind: "observed",
+          confidence: 0.75,
+          sourceTurnId: input.turnId,
+        });
+      }
+
+      allEntities[existingIndex] = updated;
+      continue;
+    }
+
+    let entity: WorldEntity = {
+      id: createId("entity"),
+      sessionId: input.sessionId,
+      type: entityType,
+      name,
+      aliases: aliases.filter(
+        (alias) => normalizeKey(alias) !== normalizeKey(name)
+      ),
+      shortDescription,
+      facts: [],
+      relationships: [],
+      lastSeenTurnIndex: input.turnIndex,
+      openThreads: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (shortDescription) {
+      entity = addOrUpdateFact({
+        entity,
+        text: shortDescription,
+        kind: "observed",
+        confidence: 0.75,
+        sourceTurnId: input.turnId,
+      });
+    }
+
+    allEntities.push(entity);
+  }
+
+  for (const factUpdate of input.statePatch.entityFactUpdates ?? []) {
+    const entityName = cleanString(factUpdate.entityName, 160);
+    const fact = cleanString(factUpdate.fact, 500);
+
+    if (!entityName || !fact) {
+      continue;
+    }
+
+    const existingIndex = findEntityIndexByNameOrAlias({
+      entities: allEntities,
+      sessionId: input.sessionId,
+      name: entityName,
+    });
+
+    if (existingIndex >= 0) {
+      const existing = allEntities[existingIndex];
+
+      allEntities[existingIndex] = addOrUpdateFact({
+        entity: {
+          ...existing,
+          lastSeenTurnIndex: input.turnIndex,
+        },
+        text: fact,
+        kind: normalizeFactKind(factUpdate.kind),
+        confidence: factUpdate.confidence,
+        sourceTurnId: input.turnId,
+      });
+
+      continue;
+    }
+
+    let entity: WorldEntity = {
+      id: createId("entity"),
+      sessionId: input.sessionId,
+      type: "event",
+      name: entityName,
+      aliases: [],
+      shortDescription: "",
+      facts: [],
+      relationships: [],
+      lastSeenTurnIndex: input.turnIndex,
+      openThreads: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    entity = addOrUpdateFact({
+      entity,
+      text: fact,
+      kind: normalizeFactKind(factUpdate.kind),
+      confidence: factUpdate.confidence,
+      sourceTurnId: input.turnId,
+    });
+
+    allEntities.push(entity);
+  }
+
+  allEntities = mergeDuplicateEntitiesForSession({
+    entities: allEntities,
+    sessionId: input.sessionId,
+  });
+
+  saveWorldEntities(allEntities);
+
+  const session = syncSessionEntities({
+    sessionId: input.sessionId,
+    entities: allEntities,
+  });
+
+  return {
+    session,
+    entities: getWorldEntities(input.sessionId),
+  };
+}
+
+export function selectRelevantMemoriesForTurn(input: {
+  session: StorySession;
+  entities: WorldEntity[];
+  playerText: string;
+  recentTurns: StoryRecentTurn[];
+  maxEntities?: number;
+}): StoryMemoryContext {
+  const maxEntities = input.maxEntities ?? 8;
+
+  const currentLocationEntity = findCurrentLocationEntity({
+    session: input.session,
+    entities: input.entities,
+  });
+
+  const recentTurnTexts = input.recentTurns.flatMap((turn) => [
+    turn.playerText,
+    turn.narratorText,
+  ]);
+
+  const scoredEntities = input.entities
+    .map((entity) => {
+      let score = 0;
+      const notes: string[] = [];
+
+      if (currentLocationEntity?.id === entity.id) {
+        score += 100;
+        notes.push("current location");
+      }
+
+      if (entityMatchesText(entity, input.playerText)) {
+        score += 80;
+        notes.push("matched player input");
+      }
+
+      if (entityMatchesAnyText(entity, recentTurnTexts)) {
+        score += 45;
+        notes.push("mentioned in recent turns");
+      }
+
+      if (entityMatchesOpenThread(entity, input.session.openThreads)) {
+        score += 40;
+        notes.push("matched open thread");
+      }
+
+      if (entity.type === "quest" && entity.openThreads.length > 0) {
+        score += 35;
+        notes.push("active quest entity");
+      }
+
+      if (entity.openThreads.length > 0) {
+        score += 25;
+        notes.push("entity has open threads");
+      }
+
+      return {
+        entity,
+        score,
+        notes,
+      };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  const selectedEntities: WorldEntity[] = [];
+
+  for (const item of scoredEntities) {
+    if (selectedEntities.some((entity) => entity.id === item.entity.id)) {
+      continue;
+    }
+
+    selectedEntities.push(item.entity);
+
+    if (selectedEntities.length >= maxEntities) {
+      break;
+    }
+  }
+
+  const retrievalNotes = scoredEntities.slice(0, maxEntities).flatMap((item) => {
+    if (item.notes.length === 0) {
+      return [];
+    }
+
+    return `${item.entity.name}: ${item.notes.join(", ")}`;
+  });
+
+  return {
+    ...(currentLocationEntity
+      ? { currentLocationEntity: toPromptMemoryEntity(currentLocationEntity) }
+      : {}),
+    relevantEntities: selectedEntities.map(toPromptMemoryEntity),
+    openThreads: input.session.openThreads,
+    retrievalNotes,
+  };
+}
